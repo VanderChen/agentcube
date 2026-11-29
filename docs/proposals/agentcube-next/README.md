@@ -238,12 +238,6 @@ the authors and reviewers of #431 before code is submitted.
 | Node agent | Host systemd service | DaemonSet (proposed) | Installed and upgraded with the chart |
 | Relation to the warm-pool path | Not in the text; in review the author described the two as successive generations | One backend per deployment | See [Backend selection and compatibility](#backend-selection-and-compatibility) |
 
-**Prototype code.** A prototype of the placeholder-Pod half exists outside this
-repository, written by colleagues of this proposal's author. Where its code
-fits, it will be adapted into the AgentCube repository under AgentCube's
-conventions; each detailed proposal lists what is taken and what is not.
-AgentCube will not depend on it as a module.
-
 **Other open pull requests** overlap with later phases and need to be
 coordinated: E2B compatibility
 ([#520](https://github.com/volcano-sh/agentcube/pull/520),
@@ -469,7 +463,7 @@ the Workload Manager writes the main record.
 ### Identity and observability seams
 
 Phase 1 ships none of these features, but fixes the shape they need. The full
-list has 52 checkable requirements ([seams.md](seams.md), in Chinese). The main
+list has 52 checkable requirements. The main
 ones:
 
 - **Identity.** Session records carry owner and tenant on every backend. Every
@@ -538,8 +532,6 @@ KVM vendor module that provides `/dev/kvm` without hardware virtualization.
 | CubeSandbox on the same host | Failed: its guest kernel resets at boot |
 | CubeSandbox on its own PVM host kernel, through its own API | Passed; 79 to 99 ms per create from a template |
 | Cross-check: guest kernels booted directly on both hosts | Only the matching pairs boot |
-
-Records are under [experiments/](experiments/README.md) (in Chinese).
 
 **Planned layers.**
 
@@ -670,17 +662,3 @@ Kubernetes side (2, 3, 12, 4), the runtime side (5, 6) and the control plane
 - Does evidence from a PVM host count for the phase 1 exit, or is a machine
   with hardware virtualization required?
 - How should this be merged with #431: update it, or supersede it?
-
-### Supporting material
-
-The working documents behind this proposal are kept next to it. They are
-currently written in Chinese.
-
-| Document | Content |
-|---|---|
-| [development-plan.md](development-plan.md) | Detailed plan: phase contents, exit criteria, decisions taken and pending, risks |
-| [gap-analysis.md](gap-analysis.md) | Gap analysis against the current code base and the candidate runtimes; why Kata first |
-| [seams.md](seams.md) | The 52 identity and observability seams |
-| [subtasks/](subtasks/) | Scope and acceptance of the twelve phase 1 work items |
-| [slides.md](slides.md) | Comparison of the three data-plane forms, with sources |
-| [experiments/](experiments/README.md) | Records of the runtime spikes |
