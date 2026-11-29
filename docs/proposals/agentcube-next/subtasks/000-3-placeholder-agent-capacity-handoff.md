@@ -12,7 +12,7 @@
 | 验证环境 | 开发机上的 Kind，接假运行时 |
 | 状态 | 未开始 |
 
-总体计划和决定事项的编号见 [README](../README.md)。接缝的编号见 [seams.md](../seams.md)。
+总体计划和决定事项的编号见 [开发计划](../development-plan.md)。接缝的编号见 [seams.md](../seams.md)。
 
 ## 目标
 

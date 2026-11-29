@@ -1,416 +1,686 @@
 ---
-title: AgentCube Next：在已有 Kubernetes 集群上运行 agent（开发计划草稿）
+title: "AgentCube Next: Kubernetes Owns the Pool, AgentCube Owns the Sessions"
 authors:
   - "@VanderChen"
 reviewers:
   - TBD
 approvers:
   - TBD
-creation-date: 2026-11-24
-last-updated: 2026-11-25
+creation-date: 2026-11-29
+last-updated: 2026-11-29
 status: draft
-tracking-issue: ""
+tracking-issue: "#430"
 ---
 
-# AgentCube Next：在已有 Kubernetes 集群上运行 agent（开发计划草稿）
+# AgentCube Next: Kubernetes Owns the Pool, AgentCube Owns the Sessions
 
-> 这是一份中文草稿，放在 fork 的分支上供方案审查，还不是提给上游的提案。定稿之后再整理成英文的 roadmap 提交上游。
->
-> 当前状态：规划阶段。没有改动任何实现代码。实验只做了 000-5 的五个 PVM 实验（2026-11-25，在一台可丢弃的虚拟机上，见 [experiments/](experiments/README.md)）；其余的结论都来自静态阅读。
->
-> 2026-11-24 第二稿：第一阶段放弃快照管理这一类事情，先把占位 Pod 的流程走通，包括占位 Pod 的 resize；运行时从 kuasar-sandbox 改为 containerd 加 Kata。改动的要点见“方向更新”一节。同日按一轮独立评审的 13 条发现修订过，处置见 [gap-analysis.md](gap-analysis.md) 第 6 节。
-> 2026-11-25：记入了 000-5 的 PVM 实验结果，以及两项决定：一个节点只有一种沙箱运行时（D21）；一次部署只运行一套后端（D22）。后者改了第一版的准出标准 V1-6 和几个子任务的范围，见 [gap-analysis.md](gap-analysis.md) 第 4.5 节。
+## Summary
 
-本文记录开发计划：分几版、每版交付什么、拆成哪些子任务、彼此的依赖、开工前要定的事。
+Today every AgentCube session is one Kubernetes Pod. Creating a session means
+writing objects to the API server, waiting for a controller, for the scheduler
+and for kubelet. This proposal adds a second way to run sessions on the same
+cluster:
 
-| 文档 | 内容 |
+- An administrator reserves part of a node for sandboxes. One ordinary Pod per
+  node, the **placeholder Pod**, holds that capacity in the scheduler's books.
+- AgentCube starts microVM sandboxes inside the reserved capacity by calling a
+  small service on the node directly. Creating or deleting a session writes
+  nothing to the Kubernetes API.
+
+Kubernetes keeps doing what it is good at: nodes, scheduling, and accounting of
+the reserved capacity. AgentCube places and tracks the sessions.
+
+The existing Pod-per-session path stays. It behaves as it does today, apart
+from two intended changes listed under
+[Identity and observability seams](#identity-and-observability-seams). The two
+paths sit behind one backend interface in the Workload Manager, and **a
+deployment enables exactly one of them**.
+
+This is the umbrella proposal. It fixes the architecture, the component
+boundaries, the interfaces between them and the delivery phases. Each component
+gets its own detailed proposal before it is implemented; they are listed in
+[Implementation Plan](#implementation-plan).
+
+**What has and has not been verified.** Nothing in this proposal has been built
+yet. The design comes from reading the AgentCube code, Kubernetes, containerd,
+Kata Containers and two snapshot-capable runtimes. The only experiments run so
+far are five runtime spikes on one machine (see [Test Plan](#test-plan)).
+In particular, these are designed but not yet exercised: driving containerd
+from the node adapter (the spikes drove containerd directly), keeping sandboxes
+in a containerd namespace that kubelet ignores, using runc as a stand-in for Kata on the same code path,
+in-place resize of a placeholder Pod, the no-op shim, and the per-pool cgroup.
+
+## Motivation
+
+Issue [#430](https://github.com/volcano-sh/agentcube/issues/430) describes four
+limits of the current design:
+
+1. **Session creation is slow.** It goes through object creation, reconcile,
+   scheduling, kubelet sync, image pull and boot. Warm pools hide this only
+   until a burst empties the pool, because refilling goes through the same path.
+2. **The API server is not built for many short-lived objects.** Each session
+   costs several writes over its life cycle.
+3. **Idle sandboxes waste resources.** A Pod per idle session holds CPU and
+   memory.
+4. **Capacity planning is mixed up with session life cycle.** "How much is
+   reserved for agents" and "how many sessions exist now" are the same number.
+
+Two observations of our own point the same way. Counting the writes in the
+agent-sandbox controller code, claiming a sandbox from a warm pool alone takes
+at least four API writes. And a warm pool holds real requests for sandboxes
+that nobody uses yet.
+
+The direction proposed in that issue is to split the two concerns: Kubernetes
+owns the pool, AgentCube owns the sessions. The issue is an open discussion.
+Proposal
+[#431](https://github.com/volcano-sh/agentcube/pull/431) designs one half of it,
+the node-level resource pool, and treats the component that creates sandboxes
+as a black box. What is missing is the whole picture: how a create request
+reaches a node, who decides whether it fits, what the session record looks
+like, how the existing path keeps working, and in which order this can be
+delivered. This proposal provides that picture and narrows the pool design to
+what the first phase needs.
+
+### Goals
+
+- Run sandboxes in capacity that Kubernetes has reserved, on nodes that also
+  run ordinary Pods, with **no Kubernetes API write per session** on the create
+  and delete path.
+- Keep "how much is reserved" (pool objects, placeholder Pod) separate from
+  "what is running" (session records).
+- Keep the existing Pod path. An installation that does not change its
+  configuration behaves as before, apart from the two intended changes
+  mentioned in the summary.
+- Support several backends through one backend interface in the Workload
+  Manager and one runtime-neutral node management interface, with **one backend enabled per
+  deployment**.
+- Phase 1: the complete placeholder-Pod flow, including manual in-place resize
+  of a pool, and a microVM created through containerd and Kata Containers by a
+  request to the native AgentCube API.
+- Leave room for identity and observability features: phase 1 fixes the data
+  model, the API signatures and the call sites, so that adding the features
+  later needs no rework.
+
+### Non-Goals
+
+- A new VMM, SDK or agent framework.
+- Replacing the default scheduler.
+- Node autoscaling, PodGroup and Queue admission, and support for schedulers
+  other than kube-scheduler and Volcano.
+- Snapshots, pause and resume, wake-on-traffic and template fast start in
+  phase 1. Kata Containers offers only create and delete. These features need a
+  snapshot-capable runtime, which is a different deployment (see
+  [Deployment forms](#deployment-forms)).
+- Running two backends in one deployment, or switching the backend while
+  sessions exist.
+- Multi-tenant hardening in phases 1 and 2. They target a controlled
+  environment: one or a few trusted nodes.
+- Automatic pool sizing and giving capacity back to ordinary workloads. Phase 1
+  resizes a pool only when an administrator changes it.
+
+## Proposal
+
+### Overall Architecture
+
+![AgentCube Next architecture: Router, Workload Manager and session store are the same for every backend; the pod backend goes through agent-sandbox to Pods; the pool backend calls a node adapter that starts microVMs inside capacity reserved by a placeholder Pod; one backend is enabled per deployment](images/architecture.svg)
+
+Reading the figure from top to bottom:
+
+- **Clients and access do not change.** The SDK creates and deletes sessions on
+  the Workload Manager and invokes them through the Router.
+- **The Workload Manager gets a backend interface.** Today's logic becomes the
+  `pod` backend without a behavior change. The new `pool` backend contains a
+  small **sandbox scheduler** that picks a pool and calls the node directly.
+- **Kubernetes holds capacity, not sessions.** A new **pool controller** turns
+  a pool class into one pool per selected node and creates one placeholder Pod
+  for each pool.
+- **On the node,** `placeholder-agent` hands the capacity that kubelet has
+  admitted to the **node adapter**. The node adapter creates and deletes
+  sandboxes inside that capacity and keeps the books for the pool.
+- **Identity and observability** are cross-cutting. Phase 1 delivers only the
+  **seams** for them: the fields, signatures and call sites that the later
+  features will plug into.
+
+### Concepts
+
+| Term | Meaning |
 |---|---|
-| 本文 | 版本、第一版的准出标准、子任务与依赖、接缝的分配、验证环境、待决定事项、风险 |
-| [gap-analysis.md](gap-analysis.md) | 方案 gap 的分析和计划的依据，包括为什么选 Kata |
-| [seams.md](seams.md) | 身份与可观测的接缝清单：第一版必须留好、以后不返工的 52 条要求 |
-| [subtasks/](subtasks/) | 第一版 12 个子任务各自的范围、取舍和验收 |
-| [slides.md](slides.md) | 讨论材料：整体架构、三种数据面形态（Pod；占位 Pod 加 Kata；占位 Pod 加带快照的节点栈）的部署与比较。Markdown 幻灯片，可以直接在这里读，也可以用 Marp 放映 |
-| [experiments/](experiments/README.md) | 000-5 的实验记录：在一台没有嵌套虚拟化的 AMD 云主机上，PVM 的宿主、Kata、CubeSandbox 能不能用。只有计划、操作记录和脚本，原始输出留在内部工作区 |
+| Backend | The implementation behind the Workload Manager that turns a session into a running sandbox. `pod`: one Pod per session through agent-sandbox, as today. `pool`: a sandbox inside a pool, created through the node adapter. |
+| Pool class (`SandboxPoolClass`) | Cluster-scoped. Says which nodes get a pool and how much capacity each pool reserves. Written by the cluster administrator. |
+| Pool (`SandboxPool`) | Cluster-scoped, one per node, created by the pool controller. Carries the desired capacity and reports what the node has applied and committed. |
+| Placeholder Pod (carrier) | An ordinary Pod, one per pool, whose `requests` equal the pool size. It exists so that the scheduler and kubelet account for the reserved capacity. It runs no workload. API fields call it the carrier of the pool. |
+| Placeholder runtime tier | Tier 0: the placeholder Pod is a normal `pause` Pod. Tier 1: a no-op containerd shim answers for it, so there is no container process, rootfs or container cgroup. Tier 1 is optional. |
+| `placeholder-agent` | Runs on every pool node. Watches the placeholder Pod, tells the node adapter how much capacity it may use, and reports pool status. |
+| Allocation gate | The rule that the node may use capacity only after kubelet reports it as allocated to the placeholder Pod. |
+| Node adapter | Runs on every pool node. Serves the node management interface to the Workload Manager, drives the sandbox runtime, and keeps the pool ledger. |
+| Ledger | The node adapter's record of what each sandbox is charged against the pool. Admission of a create request is a check against it. |
+| Sandbox scheduler | A library inside the `pool` backend. Chooses the pool for a session from the pool states it watches. |
+| Seam | Something phase 1 puts in place so that a later feature needs no rework: a field in a record, a parameter in a signature, a call site. |
+| Session, sandbox | Unchanged from the [AgentCube design](../../design/agentcube-proposal.md): one session maps to one sandbox. |
 
-## 基本信息
+### Deployment forms
 
-| 项 | 值 |
+A deployment picks one of three data-plane forms.
+
+![How the three data-plane forms are deployed: form A, one Pod per sandbox; form B, placeholder Pod plus node adapter that starts microVMs through containerd and Kata; form C, placeholder Pod plus node adapter in front of a snapshot-capable node stack](images/dataplane-forms.svg)
+
+| | Form A: Pod | Form B: placeholder Pod + Kata | Form C: placeholder Pod + snapshot-capable stack |
+|---|---|---|---|
+| Backend | `pod` (exists) | `pool` (phase 1) | `pool` (planned before phase 4) |
+| Kubernetes objects per sandbox | `Sandbox` and Pod, plus `SandboxClaim` when warm | None | None |
+| Create path | API server, agent-sandbox controller, scheduler, kubelet, container runtime | Sandbox scheduler, node adapter, containerd, Kata, VMM | Sandbox scheduler, node adapter, the stack's own API, VMM |
+| Warm-up | `SandboxWarmPool` pre-creates Pods that hold real requests | None. The placeholder Pod reserves resources, not virtual machines | Restore from a template snapshot |
+| Snapshot, pause and resume | No memory snapshot | No | Yes |
+| Kubernetes-native tooling per sandbox (kubectl, quota, NetworkPolicy, PVC) | Applies | Does not apply | Does not apply |
+| Node requirements | Any node; Kata only if a RuntimeClass asks for it | `/dev/kvm`, Kata, a VMM, `placeholder-agent`, node adapter | `/dev/kvm`, the full node stack, `placeholder-agent`, node adapter |
+| Main cost | Per-sandbox objects and scheduling; warm-up holds real resources | Every create is a cold start; ledger, admission and network are ours to build | Heavy node stack; coexistence with a Kubernetes node is not verified |
+
+Form B is the first `pool` deployment because it needs the least on the node,
+its sandbox content is a plain OCI image, and it reaches the runtime through
+containerd. Because the node adapter calls containerd and the runtime is only
+a name in that call, the same code path is expected to run with runc on a
+machine without KVM; the Kata spikes confirm this first. Candidates for form C
+are kuasar-sandbox and CubeSandbox. The open-source Kuasar project
+(`kuasar-io/kuasar`, a different project from kuasar-sandbox) sits in the same
+position as Kata; it has not been evaluated.
+
+### Core Design Decisions
+
+Only five of these are settled: the first runtime, manual resize in phase 1,
+one runtime per node, one backend per deployment, and that the components live
+in the AgentCube repository. The rest are what this
+proposal recommends, and the detailed proposals may revise them.
+
+| Decision | Choice | Reason | Status |
+|---|---|---|---|
+| Who creates sandboxes on the pool path | The Workload Manager calls the node adapter over gRPC with mTLS | Keeps the Kubernetes API off the per-session path | Proposed |
+| What reserves capacity | One ordinary Pod per node, created through the API server by the pool controller | The scheduler and kubelet account for it like any Pod; it can be resized in place; nothing has to be written to the node's manifest directory | Proposed |
+| How a pool changes size | Kubernetes in-place Pod resize of the placeholder Pod (`/resize`), triggered manually in phase 1 | Running sandboxes are not touched, and the placeholder Pod is not recreated | Manual resize in phase 1: decided |
+| Who keeps the pool books | The node adapter, for a runtime that has no node-level accounting (Kata). No overcommit in phase 1 | Admission is a synchronous, local check; a resize is a change of one number and one cgroup limit | Proposed |
+| How the limit is enforced | A parent cgroup per pool whose limit equals the pool size; every sandbox lives under it | Without it the placeholder Pod's requests are bookkeeping only | Proposed; to be confirmed by experiment |
+| How backends coexist | One backend interface, one backend per deployment, chosen by a deployment-level setting | No per-record dispatch, no mixed records in one store | Decided. That the setting defaults to `pod` is an assumption |
+| First runtime | containerd with Kata Containers; the VMM is chosen by experiment | Smallest node footprint; OCI images work as they are; create and delete are all phase 1 needs | Decided |
+| Runtimes per node | One sandbox runtime per node, and one per deployment | A decision, not a general finding. It was prompted by one measurement on a host without hardware virtualization, where Kata and CubeSandbox each booted only with its own host and guest kernel pair (one version each, cause not investigated) | Decided |
+| Where session state lives | The existing session store (Redis or Valkey), with new fields | Sessions are not Kubernetes objects on the pool path | Proposed |
+| Where the components live | In the AgentCube repository | They are maintained and released with AgentCube | Decided |
+| How the components are packaged | Pool controller as its own Deployment, `placeholder-agent` as a DaemonSet, node adapter and shim as separate binaries | The Workload Manager has no leader election and should not gain node-level permissions | Proposed |
+| Who may use phases 1 and 2 | A controlled environment: one or a few trusted nodes, not multi-tenant | Several hardening items come only in phase 3 | Proposed |
+
+### Component Responsibility Matrix
+
+| Component | Status | Responsibilities | Deployment |
+|---|---|---|---|
+| Router | Extended | Authentication, session routing, proxy to the sandbox endpoint. Gains the authorization call site and structured access logs | As today |
+| Workload Manager | Extended | Session life cycle, templates, garbage collection. Gains the backend interface, the backend setting and the `pool` backend | As today |
+| Sandbox scheduler | New | Picks a pool for a session; keeps a directory of pools and node adapter addresses | Library inside the Workload Manager |
+| Session store | Extended | Session records with backend, pool, node and ownership fields; conditional writes; outbox | As today |
+| Pool controller | New | Pool class to pools; creates and recreates the placeholder Pod; aggregates pool phase; finalizers | Deployment with leader election; meant for `pool` deployments only |
+| Placeholder runtime (no-op shim) | New, optional | Answers the containerd Task API for the placeholder Pod without starting a process | containerd runtime handler plus a RuntimeClass |
+| `placeholder-agent` | New | Allocation gate; applies capacity to the node adapter and reads it back; writes `/resize`; pool status and Lease | DaemonSet (proposed) |
+| Node adapter | New | Node management interface; runtime driver; ledger and admission; pool cgroup; sandbox network namespace; intent log | Host service or privileged DaemonSet (open) |
+| Sandbox runtime | Third party | Starts the microVM. Phase 1: containerd and Kata Containers | Installed on the node by the operator |
+
+### Relationship to existing work
+
+**#431.** This proposal builds on #431. It proposes to keep the API group, the two object
+kinds, the pool phases, phase aggregation by the controller and the Lease-based
+liveness check. It differs in the points below. They need to be settled with
+the authors and reviewers of #431 before code is submitted.
+
+| Topic | #431 | This proposal | Why |
+|---|---|---|---|
+| Carrier of the reservation | Static Pod written by the node agent | Ordinary Pod created by the pool controller | In-place resize is not available for static Pods; a normal Pod is bound by the configured scheduler and needs no manifest file on the node |
+| Changing the pool size | The static Pod manifest is updated and the Pod is deleted and recreated; the agent daemon adjusts resources when the shim forwards `Create` | In-place resize through `/resize`; the node applies capacity before or after it, depending on direction | The Pod stays in the API throughout, so the scheduler's view has no gap |
+| Role of the shim | Required: the resize is triggered through the shim's `Create` call and carried out by the agent daemon | Optional tier 1, a pure no-op. Tier 0 is a plain `pause` Pod | The flow can be delivered and verified without a custom shim |
+| Kubernetes version | No dependency on in-place Pod resize, no hard version requirement | Kubernetes 1.35 or later (proposed) | Follows from using in-place resize |
+| Spec and status fields | `selector`, `resourcePolicy`, `override`, status for `node-ctl` | Redefined; see the sketch under [Kubernetes objects](#kubernetes-objects) | The fields follow the new carrier, the capacity operations and the node adapter |
+| Component that creates sandboxes | `node-ctl`, a black box | Node adapter with a defined, runtime-neutral interface; the runtime behind it is replaceable | The create path is part of this design |
+| Node agent | Host systemd service | DaemonSet (proposed) | Installed and upgraded with the chart |
+| Relation to the warm-pool path | Not in the text; in review the author described the two as successive generations | One backend per deployment | See [Backend selection and compatibility](#backend-selection-and-compatibility) |
+
+**Prototype code.** A prototype of the placeholder-Pod half exists outside this
+repository, written by colleagues of this proposal's author. Where its code
+fits, it will be adapted into the AgentCube repository under AgentCube's
+conventions; each detailed proposal lists what is taken and what is not.
+AgentCube will not depend on it as a module.
+
+**Other open pull requests** overlap with later phases and need to be
+coordinated: E2B compatibility
+([#520](https://github.com/volcano-sh/agentcube/pull/520),
+[#275](https://github.com/volcano-sh/agentcube/pull/275)), metrics
+([#353](https://github.com/volcano-sh/agentcube/pull/353)), the session query
+API ([#331](https://github.com/volcano-sh/agentcube/pull/331)) and atomicity
+fixes in the session store
+([#511](https://github.com/volcano-sh/agentcube/pull/511),
+[#495](https://github.com/volcano-sh/agentcube/pull/495)).
+
+## User Stories
+
+**Platform administrator.** I label a group of nodes and create one
+`SandboxPoolClass` that reserves 16 CPUs and 64 GiB on each. I see one pool per
+node become `Ready`, and the capacity left for ordinary Pods on the node drops
+by exactly that amount. Later I change the class to 24 CPUs; pools grow in place where
+the node has room and report why where it does not. No sandbox is interrupted.
+
+**Agent developer.** I call the same AgentCube API as today. On a `pool`
+deployment my session is a microVM and is ready without any Kubernetes object
+being created for it. If the pool is full I get an immediate "no capacity"
+error instead of a pending Pod.
+
+**Existing user.** I upgrade AgentCube and change nothing. The backend is
+`pod`, my `AgentRuntime` and `CodeInterpreter` objects and SDK calls behave as
+before, and nothing I use depends on a pool component.
+
+## Design Details
+
+Interfaces, field names and object names in this section are working
+definitions. The contracts sub-proposal turns them into reviewable API types
+and protobuf files.
+
+### Kubernetes objects
+
+| Object | Scope and name | Created by | Notes |
+|---|---|---|---|
+| `SandboxPoolClass` | Cluster | Administrator | API group `sandboxpool.agentcube.volcano.sh/v1alpha1`, as in #431 (proposed) |
+| `SandboxPool` | Cluster, one per node, deterministic name | Pool controller | |
+| Placeholder Pod | Pool namespace, one per pool | Pool controller | No `hostNetwork`; the namespace needs no privileged Pod Security level; tenants cannot create Pods in it |
+| Lease | Namespace and name are open (named after the pool or the node) | `placeholder-agent` renews | The pool controller judges agent liveness from it |
+| PriorityClass | Cluster | Installation | Value not above 1e9, never preempts |
+| RuntimeClass `placeholder` | Cluster | Installation | Tier 1 only |
+| Event | On pool objects only | Pool controller, `placeholder-agent` | |
+| `Sandbox`, `SandboxClaim`, `SandboxWarmPool` | Tenant namespace | `pod` backend | Unchanged; `pod` deployments only |
+
+Sketch of the two new kinds. It is illustrative: it shows which information
+lives where, and the field names are not final.
+
+```yaml
+# illustrative; names not final
+apiVersion: sandboxpool.agentcube.volcano.sh/v1alpha1
+kind: SandboxPoolClass
+metadata:
+  name: kata-default
+spec:
+  nodeSelector:              # immutable
+    matchLabels:
+      agentcube.volcano.sh/sandbox-pool: "true"
+  capacity:                  # per node; may be changed, see "Manual resize"
+    cpu: "16"
+    memory: 64Gi
+  schedulerName: ""          # empty: kube-scheduler
+  priorityClassName: sandbox-pool   # placement of this field is open
+  runtimeClassName: ""       # empty: tier 0 (pause); "placeholder": tier 1
+  allowedNamespaces: ["team-a"]
+---
+apiVersion: sandboxpool.agentcube.volcano.sh/v1alpha1
+kind: SandboxPool
+metadata:
+  name: placeholder-node-1
+spec:
+  classRef: {name: kata-default}
+  nodeName: node-1
+  drain: false
+  capacity:
+    desired: {cpu: "16", memory: 64Gi}
+    operation: 3             # fences stale capacity operations
+    reason: ClassUpdated
+status:
+  phase: Ready               # Pending | Ready | Degraded | Unready
+  carrier: {namespace: "...", name: "...", podUID: "...", present: true}
+  capacity:
+    operation: 3             # last capacity operation seen, and its stage
+    stage: Applied
+    requested: {cpu: "16", memory: 64Gi}   # placeholder Pod requests
+    allocated: {cpu: "16", memory: 64Gi}   # admitted by kubelet
+    applied:   {cpu: "16", memory: 64Gi}   # in force in the node adapter
+    committed: {cpu: "6", memory: 20Gi}    # charged to running sandboxes
+  provider: {implementation: kata}             # from Describe of the node adapter
+  nodeAgent: {connected: true, controlEndpoint: "..."}   # node adapter address
+  conditions: []             # ResourceSynced, ResizeDeferred, ShrinkDeferred, InvariantViolated, ...
+```
+
+Status has two writers, the pool controller and `placeholder-agent`. Each uses
+server-side apply with its own field manager and owns its own fields, as #431
+describes.
+
+### Interfaces
+
+| Interface | Caller → callee | Transport | Phase 1 surface |
+|---|---|---|---|
+| Native API | Client → Router, Workload Manager | HTTPS | Unchanged paths, bodies and synchronous semantics |
+| Backend interface | Workload Manager session logic → `pod` or `pool` backend | In process | Create, delete and garbage collection of a session's sandbox; pause and resume are reserved for later phases. Errors: no capacity, pool unavailable, outcome unknown. Whether "capability mismatch" is still needed with one runtime per deployment is open |
+| Placement interface | `pool` backend → sandbox scheduler | In process | Choose a pool for one create request, and report the outcome back |
+| Node management interface | Workload Manager → node adapter | gRPC with mTLS | `Describe`, `CreateSandbox`, `GetSandbox`, `ListSandboxes`, `DeleteSandbox`, `Watch`. The remaining methods (pause, resume, snapshot, update) are defined and return "unimplemented" unless the runtime declares the capability in `Describe` |
+| Capacity interface | `placeholder-agent` → node adapter | Local Unix socket, protected by file permissions and peer credentials | `ApplyPool`, `GetPoolState`, `SetDrain`, `RemovePool`. Capacity operations carry an operation number, which makes retries idempotent and rejects stale ones; updates about the placeholder Pod use a separate sequence |
+| Kubernetes API | Pool controller, `placeholder-agent`, `pod` backend; the `pool` backend only watches pools | Kubernetes | Pool objects, placeholder Pod, `/resize`, Lease, Events |
+
+The node management interface is the only thing a runtime integration has to
+implement. A runtime that cannot do something says so in `Describe`; the
+Workload Manager does not guess.
+
+### Key flows
+
+**Pool bring-up.**
+
+1. The pool controller sees a `SandboxPoolClass`, creates one `SandboxPool` per
+   selected node, and one placeholder Pod per pool.
+2. The scheduler binds the Pod; kubelet admits it. While the Pod is `Pending`
+   the pool admits nothing.
+3. **Allocation gate.** `placeholder-agent` waits until kubelet reports the
+   resources as allocated to the Pod. Only then does it call `ApplyPool` on the
+   node adapter, and it trusts the value it reads back, not the value it sent.
+4. `placeholder-agent` writes the applied capacity and the node adapter address
+   to the pool status. The controller sets the phase to `Ready`.
+
+**Loss of the placeholder Pod.** The pool stops admitting at once and becomes
+`Degraded`. Running sandboxes stay alive. The controller recreates the Pod on
+the same node, and the pool admits again only after the allocation gate has
+passed for the new Pod. If the Pod cannot be restored, phase 1 keeps the pool
+closed and raises an alert; draining is manual.
+
+**Session creation on a `pool` deployment.**
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant W as Workload Manager (pool backend)
+    participant S as Session store
+    participant A as Node adapter
+    participant R as containerd + Kata
+    C->>W: create session (native API)
+    W->>W: authorization check
+    W->>S: create pending record
+    W->>W: pick a pool
+    W->>S: record the target (node, pool, sandbox ID)
+    W->>A: CreateSandbox (gRPC + mTLS)
+    A->>A: admit against the ledger, write intent
+    A->>R: create and start microVM in the pool cgroup
+    R-->>A: running
+    A-->>W: ready, endpoint
+    W->>S: mark session ready (backend, pool, node)
+    W-->>C: session ID
+```
+
+- The pending record is created before placement, and the target is recorded
+  **before** the node is called, so a crash of the Workload Manager cannot
+  leave a microVM that no record points to.
+- The node adapter writes its intent before it calls the runtime, for the same
+  reason on its side.
+- Admission charges the declared size plus a fixed per-sandbox overhead. If the
+  sum would exceed the applied capacity, the create fails immediately with "no
+  capacity". Existing sandboxes are not affected.
+- Deletion removes the sandbox from containerd and releases its charge only
+  after the host resources are confirmed free.
+- No Kubernetes object is created, updated or deleted in this flow.
+
+**Manual resize.** An administrator changes the capacity in the pool class. The
+pool controller copies it to each pool with a new operation number. One rule
+drives the order of the steps: while the placeholder Pod exists, the requests
+the scheduler sees are never below the capacity applied on the node. This
+sequence is designed and has not been exercised yet.
+
+- **Grow:** `placeholder-agent` writes `/resize` on the placeholder Pod, waits
+  for kubelet to allocate, then applies the larger capacity to the node adapter
+  and reads it back. If the node has no room the resize is deferred, and rolled
+  back after a timeout. Ordinary Pods are neither evicted nor preempted.
+- **Shrink:** the order is reversed. The node adapter is asked first and
+  refuses while the committed amount is above the target; the Pod's requests
+  stay unchanged meanwhile. Only after the node has applied the smaller
+  capacity is `/resize` written.
+- A change that raises one resource and lowers another has no safe order and
+  is refused; the administrator makes it in two steps.
+- The pool controller has no `pods/resize` permission; only `placeholder-agent`
+  does.
+
+### Session store
+
+The session record gains fields and stays backward compatible: `backend`
+(missing means `pod`), pool and node, owner and tenant, a generation counter, a
+revocation watermark, the trace context of the create request, and resource
+size. The store gains three indexes for pool sessions (public sandbox ID,
+namespace, pool), three conditional atomic operations (create a pending record
+that fails if it exists, change state after comparing version and generation,
+confirm deletion of the record with its index entries), and an **outbox**: a
+queue inside the store for records that must not be lost, written in the same
+atomic step as the state change (life cycle events now, metering later). Only
+the Workload Manager writes the main record.
+
+### Backend selection and compatibility
+
+- The backend is a deployment-level setting. Proposed: a chart value passed to
+  the Workload Manager, the Router and the controllers, with the values `pod`
+  (default) and `pool`.
+- A `pod` deployment passes the existing end-to-end tests unchanged and does
+  not depend on any pool component.
+- A `pool` deployment creates no agent-sandbox objects. Whether each kind of
+  deployment installs only its own CRDs and controllers is open.
+- Switching the backend with live sessions is not supported. Sessions are
+  drained first. At startup the Workload Manager checks the store for records
+  of another backend and refuses to start (proposed) or raises an alert.
+- Rolling back to a version that does not know the `pool` backend counts as a
+  switch: the old garbage collector would delete pool session records without
+  destroying the microVMs.
+- **Customer-facing APIs are meant to be the same on every backend. Phase 1
+  does not get there, and says so:** on a `pool` deployment `AgentRuntime` is
+  reported as unsupported (its template is a full PodSpec), there is no data
+  path through the Router yet, and `CodeInterpreter` fields such as
+  `warmPoolSize` and `authMode` get a documented per-backend meaning. A phase 1
+  `pool` deployment is for verification, not for serving customers.
+
+### Identity and observability seams
+
+Phase 1 ships none of these features, but fixes the shape they need. The full
+list has 52 checkable requirements ([seams.md](seams.md), in Chinese). The main
+ones:
+
+- **Identity.** Session records carry owner and tenant on every backend. Every
+  client-facing operation is registered and passes one authorization decision
+  point before the backend is called; an unregistered operation is rejected.
+  The node management interface carries typed ownership fields. Each node component
+  has its own credential; the shim has none. The pool path does not use the
+  Router's signing key.
+- **Observability.** Correlation keys are defined once under the `agentcube.`
+  prefix. One create is one trace from the entry point to the node adapter.
+  Each state change produces one life cycle event in the same atomic write.
+  Metric labels never include an identifier that grows with the number of
+  sessions.
+
+Two behavior changes are intended in phase 1: unregistered operations are
+rejected, and the Router's access log becomes structured. Authentication and
+authorization rules are otherwise not tightened in phase 1.
+
+### Requirements and bootstrap
+
+- Proposed minimum versions: Kubernetes 1.35 (in-place resize is stable there)
+  and containerd 2.0. Resize behaves differently in 1.35 and 1.37 when it
+  cannot be satisfied, so both are tested.
+- Pool nodes do not enable swap. The pool namespace has no LimitRange that
+  injects default limits.
+- Form B nodes need `/dev/kvm`, cgroup v2, a pinned Kata version and the chosen
+  VMM.
+- Phase 1 allows manual installation of the runtime, of the node adapter's
+  server certificate and of the Workload Manager's client certificate. The node
+  adapter accepts only the Workload Manager's identity, not any certificate
+  from the same CA.
+- The sandbox scheduler discovers node adapter addresses from pool status.
+- The node adapter records each operation in a node-local intent log before it
+  calls the runtime, and answers a retry from that log.
+- Sandbox network in phase 1: the node adapter prepares a network namespace per
+  sandbox, and the sandbox only has to be reachable from its node. What is
+  plugged into the namespace (a CNI plugin or the kuasar-sandbox `connector`)
+  is decided by experiment.
+
+## Risks and Mitigations
+
+| Risk | Mitigation |
 |---|---|
-| 目标项目 | `agentcube` |
-| 基线 | `upstream/main`（`volcano-sh/agentcube`）@ `6dafef4a8092cf2ac08496dcf4273d3aaa99f010`（规划时）。每个子任务开工时重新取基线并各自记录 |
-| 设计来源（下称“提案”） | 一份内部的设计提案《AgentCube Next：在已有 Kubernetes 集群上运行 agent》，2026-11-21 定稿，2026-11-23 修订，没有公开。它是静态设计，没有原型，实验一个都没有执行。本文引用它的文件名和编号时，指的都是这份内部文档 |
-| 参考实现 | 私有仓库 `kuasar-sandbox/sandbox-pool` @ `e440730bf207e5e13fc597ada4857aece33a773e`（2026-08-25）。它没有 LICENSE 文件；作者与本计划的负责人同属一个组织，已确认源码可以复用 |
-| 首个运行时（已确认） | containerd 加 Kata Containers，VMM 由实验定（Firecracker、Cloud Hypervisor、Dragonball）。此前的 Kata 研究读的是 4.4.0（commit `2e1efbe1`）；钉住哪个版本由 000-5 定 |
-| 相关上游 PR | [#431](https://github.com/volcano-sh/agentcube/pull/431) 池管理提案（草稿，没有批准）；[#520](https://github.com/volcano-sh/agentcube/pull/520) E2B 兼容提案；[#275](https://github.com/volcano-sh/agentcube/pull/275) E2B 兼容层；[#353](https://github.com/volcano-sh/agentcube/pull/353) 指标；[#331](https://github.com/volcano-sh/agentcube/pull/331) 会话查询接口 |
-| 分析材料 | 内部的分析报告（基线现状、sandbox-pool 分析、运行时调研、提案摘要、两次计划评审，以及之后讨论材料的调研与评审、D22 的影响分析），以及内部的 Kata 研究笔记和 PVM 证据包。它们留在内部工作区，没有随本分支推送；本文和 gap 分析里说“内部报告 N”时指的就是它们 |
-
-几个编号的含义：`000` 是这项工作在内部工作区的任务编号，`000-1` 至 `000-12` 是它的子任务；`D1` 至 `D22` 是本文“待决定事项”里的编号，“待定问题 N”是那一节末尾一张表里的编号；`V1-1` 至 `V1-8` 是第一版的准出标准；`I-n`、`O-n` 是接缝清单里的编号；`M1` 至 `M14` 是提案的模块编号，对照表在 [seams.md](seams.md) 的开头；`一-1` 这样的编号是提案阶段一的准出标准；`KD-`、`ND-`、`PD-` 开头的是提案里待决策的编号，`OQ-` 是提案的跨文档未决问题，`KE-`、`NE-` 是提案的实验编号，`KA-`、`KB-` 是 000-5 自己的实验编号。“开发机”指目前用来做这项工作的机器，它是一台没有 KVM 的虚拟机。
-
-## 目标
-
-1. **第一版**：把占位 Pod 的流程走通，包括占位 Pod 的原地调整（resize）；然后经 containerd 加 Kata 成功发放 microVM。第一阶段放弃快照管理这一类事情。
-2. **保留身份（identity）和可观测（observability）的可扩展性。** 第一版不交付这两条线的功能，但以后加功能时不返工。
-3. **实现上可以复用 sandbox-pool**，但复用不是要求，按实际需要取舍。必要的组件在 agentcube 仓库里维护。
-4. **后续版本**由本计划安排，最终用于向上游社区提出 roadmap。
-5. **支持多个后端，一次部署只运行一套**（2026-11-25 确认，D22）。对客户的接口要在各后端之间拉齐。
-
-## 对目标的理解
-
-标了“假设”的是计划作者的读法，需要负责人确认，对应“待决定事项”里的编号。
-
-1. **第一版的范围。**
-   - “占位 Pod 的流程”读作：池类与池两个对象、池控制器、占位 Pod、`placeholder-agent` 把容量交给节点、占位 Pod 丢失后停止准入并重建，以及手工改池的大小时占位 Pod 的原地调整。占位 Pod 还是一个，它占住的资源用来在节点上起多个 Kata 沙箱。
-   - “成功发放 microVM”读作（假设，D3）：在后端设为 `pool` 的部署里（D22），一次经 AgentCube 原生创建接口的请求，经 WorkloadManager 的 `pool` 后端、沙箱调度器、节点适配器到达节点；containerd 经 Kata 拉起一台 microVM，会话记录为就绪；能在里面执行一条命令；删除之后池的已承诺量归零。执行命令这一步经 containerd 验证。经 Router 访问沙箱的数据面和 E2B SDK 不在第一版；D22 之后同一套部署里没有 `pod` 后端在旁边，所以第一版的 `pool` 部署只用来验证，还不能对客户提供服务。
-2. **身份与可观测。** 数据模型、接口签名和调用路径按清单留好接缝。清单见 [seams.md](seams.md)，分配见“身份与可观测的接缝”一节。
-3. **复用 sandbox-pool。** 它只覆盖占位 Pod 这一半，没有任何创建沙箱的代码，并且是四周写成的原型。所以按组件取舍：代码与第一版的需要吻合的就移植，不吻合的新写，见下一节。AgentCube 需要的组件都在 agentcube 仓库里维护，agentcube 不依赖 sandbox-pool 这个模块。
-4. **先提案后实现。** 本轮只产出 gap 分析、计划和子任务。每个子任务开工后先写实施提案，批准之后再改代码。
-5. **一个节点只有一种沙箱运行时（2026-11-25 确认，D21）。** PVM 的实验测到 Kata 和 CubeSandbox 各要各的宿主之后定的：不需要两者并存；一个节点上只装一种发放沙箱的运行时。这里的“运行时”指发放沙箱的那一种（Kata、kuasar-sandbox、CubeSandbox）；Kubernetes 自己用的 runc 和档 1 的占位 shim 不算（假设）。当时还写了“以后接入带快照的运行时，放在另外的节点上”，这半句已经被下一条取代。后续的开发和 000-5 第二段的实验在那台虚拟机上做，用 Kata 的那一种宿主（假设，D2）。
-6. **一次部署只运行一套后端（2026-11-25 确认，D22）。** 上一条的加强：设计目标是支持多个后端，但整套系统在部署时只运行一套。
-   - 范围是整套数据面。一次部署在三种形态里取一种：`pod` 后端（形态 A）、`pool` 后端加 Kata（形态 B）、`pool` 后端加带快照的运行时（形态 C）。WorkloadManager 只启用一个后端；后端是部署级的配置，不再按模板选。后端接口和与运行时无关的节点管理接口照旧保留，它们就是“支持多个后端”的落脚点。以后接入带快照的运行时，是另一套部署，不是同一套部署里的另一些节点。
-   - 对客户的接口要在各后端之间拉齐；`pool` 部署里的 `AgentRuntime` 记为遗留项，第一版不解决。读作（假设）：对客户的接口指 `AgentRuntime` 和 `CodeInterpreter` 两个对象、原生创建接口、SDK 和 CLI；目标是同一套接口，不论这次部署启用哪个后端都能用。在补齐之前，`pool` 部署里 `AgentRuntime` 不可用：它的模板是完整的 PodSpec，而这次部署里没有 `pod` 后端。第一版里怎样报出来，见待定问题 7。
-   - 不支持带着存量会话换后端。切换之前先清空会话；WorkloadManager 启动时发现存储里有别的后端的记录，就拒绝启动或告警。取哪一个由 000-10 的实施提案定，建议拒绝启动。
-   - 两条读法（假设）：“一次部署”指一个集群里的一套 AgentCube 安装，同一个集群里不装两套后端不同的 AgentCube；缺省的后端是 `pod`，所以不改配置的安装行为不变。两条都要负责人确认，见待定问题 1、2。
-   - 计划作者据此的处置，不是负责人的原话：计划里有四处被取代，即按模板选后端、创建开关、原来的 V1-6、“关掉开关之后仍要处理存量的池会话”；第一版的 `pool` 部署只用来验证。依据和逐项的对照在 [gap-analysis.md](gap-analysis.md) 第 4.5 节；它带出来的问题列在“待决定事项”一节的末尾。
-
-## sandbox-pool 的复用：按组件取舍
-
-sandbox-pool 的作者与本计划的负责人同属一个组织，源码允许复用。但“移植并改造”不是要求，要按实际需要分析。
-
-所以复用是一项许可，不是默认做法。下表按组件判断：第一版需要什么，sandbox-pool 里对应的代码与这个需要吻合到什么程度。判断依据是对 `sandbox-pool/` @ `e440730b` 的函数级盘点，依据和行数在 [gap-analysis.md](gap-analysis.md) 第 3.2 节。
-
-| 组件 | 第一版需要的 | sandbox-pool 里的代码 | 取舍 |
-|---|---|---|---|
-| 池类控制器 | 按节点选择器展开，一节点一池，名字确定，节点冲突检查 | 历史提交 `b5fb66c` 的 `class_reconciler.go`，做的正是这件事，没有发现与提案相反的假设 | **移植，小改** |
-| 池控制器 | Phase 聚合、按 Lease 判活、节点不存在的处理、finalizer；承载体丢失后的重建 | `pool_reconciler.go`，约三分之二的函数对得上；承载体丢失的处理没有；回填节点名、按副本清理的部分用不上 | **移植对得上的部分，承载体一段新写** |
-| 占位 Pod 的构造 | 节俭规格 | `pod_builder.go`，逐个字段几乎都与提案相反 | **新写**，约百行 |
-| 两个 CRD 的类型 | 提案的对象模型，并要过上游的 API 评审 | 池的类型里一半是 node-ctl、副本集、改容量的字段；池类的类型只在历史提交里 | **新写**，字段形状作参考 |
-| shim 的启动握手 | containerd v2 的启动协议 | `shim_proxy.go` 里的 `shimManager`，完整，并且记着提案没有取证的细节 | **原样移植**，这是最有价值的一段 |
-| shim 的任务状态机 | 自己应答 Task API | `daemon_ttrpc.go` 里的合成任务状态机可用；`Create` 的大半是改容量的逻辑；四个应答与提案相反 | **状态机移植后改，`Create` 等五个应答重写** |
-| `placeholder-agent` 的主体 | 按节点名选池、监听 Pod、分配闸门、调容量接口 | 中心结构体约 70 个字段，其中约 20 个是 node-ctl 的；用动态客户端加标签选池；主函数里大半是密钥材料 | **新写**，只取几个小片段：Lease 续租、condition 的比较与设置、进程锁、原子写文件 |
-| 占位 Pod 的原地调整 | 写 `/resize`、等 kubelet 分配、扩缩的次序与回退 | `pool_resize.go`、`pod_spec_updater.go` 和 `daemon_ttrpc.go` 里的扩缩处理，约 1300 行。它用普通的 Pod patch 并指望容器被重建，在标准 Kubernetes 上走不通 | **重写**；“先查已承诺量再缩”和“被推迟的缩容从状态里恢复”两个做法作参考 |
-| kuasar 的线协议客户端 | 第一版用不上：运行时取 Kata | `pkg/nodectl` 的客户端与编解码，与 kuasar 当前版本一致 | **不取用**；以后接入 kuasar 时再看 |
-| 指标、两个 `main`、小工具函数 | 按 agentcube 的约定和提案的指标规则 | 指标前缀与埋点方式不同；工具函数有一个与 apimachinery 的现成函数重复 | **新写**，指标清单作参考 |
-| 测试 | — | 全部建在它自写的内存客户端上 | **重写**；它的用例场景作参考 |
-| 节点适配器、容量接口、节点管理接口、会话路径 | — | 没有 | **新写** |
-
-合起来，sandbox-pool 里对第一版有实际复用价值的代码约 2000 行（非测试），集中在池类控制器、池控制器、shim 三处。这是计划作者按函数清单估的，不是做出来之后量的。它比参考实现分析报告里“约 500 行原样、约 6000 行改造”的口径小，差别主要在 `placeholder-agent`：报告把它的四个大文件算作“改造后移植”，逐函数看下来，要留的骨架建在动态客户端和标签选择上，而提案要的是按节点名选池，改造不如新写。
-
-另外两条约定：
-
-- 必要的组件（池控制器、shim、`placeholder-agent`、节点适配器）都在 agentcube 仓库里维护，agentcube 不依赖 sandbox-pool 这个模块。
-- 凡是移植的文件或片段，出处记在子任务的实施提案里，并注明是原样取用还是改过。
-
-## 方向更新（2026-11-24）：先走通占位 Pod 的流程，含 resize；运行时取 Kata
-
-计划的第一稿把首个运行时建议为 kuasar-sandbox，池的大小在第一版固定，运行中调整排在第四版。负责人随后确定了下面的方向，计划据此改过。
-
-**确定的方向。** 第一阶段放弃快照管理这一类事情，先把占位 Pod 的流程走通，包括占位 Pod 的 resize。占位 Pod 还是一个，它占住的资源用来在节点上起多个 Kata 沙箱：containerd 经 Kata 拉起 microVM。
-
-| 事项 | 第一稿 | 现在 |
-|---|---|---|
-| 首个运行时（D1） | 建议 kuasar-sandbox | containerd 加 Kata，VMM 由实验定（Firecracker、Cloud Hypervisor、Dragonball） |
-| 池的大小 | 第一版固定，运行中调整在第四版 | 第一版就做手工调整（D17）；自动调节仍在第四版 |
-| 池的账本与准入 | 归运行时，节点适配器只翻译 | 归节点适配器。Kata 不做节点级的记账 |
-| 快照、暂停恢复、流量唤醒、模板快速启动 | 第四版，由 kuasar 提供 | 第一阶段放弃。以后靠接入第二种运行时，或者等 Kata 上游。D22 之后，第二种运行时是另一种部署 |
-| 子任务 | 000-1 至 000-11 | 000-5 改为 Kata 的接入实验；000-6 的驱动改为 containerd 加 Kata；新增 000-12“占位 Pod 的原地调整” |
-
-**为什么这个取舍成立。**
-
-- resize 在两条路线上的难度相反。kuasar 上改容量是一次 conductor 重启，在途的创建会失败；账本归我们自己之后，改容量就是改账本上的数字，再改一个父 cgroup 的上限。
-- Kata 的短处是只有创建和删除，没有暂停恢复、快照和模板快速启动。这些正好不在第一阶段的范围里。
-- 节点适配器调的是 containerd 的接口，用哪个运行时只是一个名字。开发机上可以先用 runc 当替身把同一条路径走通，不需要 KVM。
-- Kata 的沙箱就是 OCI 镜像，与 agentcube 现有的镜像模板对得上，不需要模板构建管线。
-
-**代价。**
-
-- 以后要快照、暂停恢复时，得接入第二种运行时。节点适配器的接口保持与运行时无关，是这个代价有界的前提。D22 之后，“接入”指产品支持这种运行时；一套 Kata 的部署要用上它，得清空之后换成那种部署，这也是代价的一部分。
-- 账本、准入、每个沙箱的开销、沙箱的网络，Kata 都不提供，要节点适配器自己做。
-- 每次创建都是冷启动。
-- Kata 要 `/dev/kvm`，开发机上起不了 Kata 的 microVM。
-
-依据是 内部的 Kata 研究笔记和 [gap-analysis.md](gap-analysis.md) 第 3.3、4.2 节。笔记读的是 Kata 4.4.0（commit `2e1efbe1`），是静态阅读。
-
-## 开发计划
-
-### 版本总览
-
-| 版本 | 目标 | 对应提案 | 准出 |
-|---|---|---|---|
-| 第一版 | 占位 Pod 的完整流程，含手工的原地调整；经 containerd 加 Kata 发放 microVM；留好身份与可观测的接缝。不做快照和暂停恢复 | 阶段一的一个子集，加上阶段二里占位 Pod 热扩容的手工部分 | 本文“第一版的准出标准” |
-| 第二版 | 数据面与 E2B 核心档：未修改的 E2B SDK 创建沙箱并执行命令；绑定到沙箱的访问令牌 | 阶段一，其中含提案的第一个里程碑 | 提案准出标准 一-1、一-10 |
-| 第三版 | 阶段一收尾：对账与围栏、多副本放置、运行时一致性测试、可观测补齐、池的运维加固 | 阶段一的其余部分 | 一-2 至 一-13（一-14 是条件项） |
-| 第四版 | 自动调节容量与向常规负载让出；出站与凭据、审计、计量；接入一种带快照的运行时之后做暂停与恢复 | 阶段二 | 提案 二-1 起 |
-| 第五版 | 负载层、会话组与 fork、委托授权、持久卷、沙箱内观测、GUI 档 | 阶段三 | 提案 三-1 起 |
-| 第六版 | 抢占落为暂停、与 NodeShard 并用 | 阶段四 | 提案 四-1 起 |
-
-提案的阶段一被拆成三版，原因是这里要的第一版比阶段一窄。第一版和第二版面向受控的环境：单个或少量可信的节点，不对多租户开放（D16）。第三版里的两项加固，即按节点身份限制状态写入和适配器重启后的恢复，要在向多节点或多租户环境开放之前完成。
-
-### 第一版的准出标准
-
-| 编号 | 标准 | 对应提案 | 验证环境 |
-|---|---|---|---|
-| V1-1 | 建一个池类之后，每个被选中的节点上有一个池和一个占位 Pod（档 0，普通 pause Pod），Pod 为 Ready；节点已请求量的增加值等于它的 requests；占位 Pod 不用 `hostNetwork`，池命名空间不需要特权级，租户在其中没有建 Pod 的权限 | 一-3 的档 0 部分、一-5 | 开发机上的 Kind |
-| V1-2 | 占位 Pod 还在 Pending 时池不开放准入；kubelet 分配之后才向节点应用容量，并以回读值为准。删除占位 Pod：池立即停止准入并标为 Degraded，已有沙箱存活；控制器在原节点重建，过了分配闸门才恢复准入。删除全部池之后节点可分配量回到启用之前 | 一-4 | 开发机上的 Kind；带 KVM 的机器 |
-| V1-3 | 档 1（空操作 shim）：占位 Pod 为 Ready，节点上只有一个 shim 进程，没有容器进程、rootfs 挂载和容器 cgroup；重启 containerd 后任务保留；`Update` 应答成功，V1-8 的调整在档 1 上同样完成。**不在关键路径上**：实验不通过时第一版以档 0 准出，并记录原因 | 一-3 的档 1 部分 | 开发机上的 Kind |
-| V1-4 | 在后端设为 `pool` 的部署里，经原生创建接口发起一次创建（D22；原先写的是“模板选择 `pool` 后端”）：containerd 经 Kata 拉起一台 microVM，它的进程在池所在的 Kubernetes 节点上（记录进程与 cgroup 的路径、资源配置）；会话记录为就绪，带后端、池、节点；能在其中执行一条命令；删除后 containerd 里没有这个沙箱，池的已承诺量归零。创建与删除期间没有按会话的 Kubernetes API 写入，也没有新增 Kubernetes 对象。执行命令的做法：节点上的工具经 containerd 在沙箱里执行 | 一-2 的一部分 | 带 KVM 的机器。同一条路径先在开发机上的 Kind 上用 runc 当替身走通 |
-| V1-5 | 池放不下时，创建立即向客户端返回“无容量”。准入由节点适配器的账本做出，每个沙箱按声明规格加固定开销记账；已有的沙箱不受影响 | 一-7 的第 5 条、一-8 的一小部分 | 开发机上的 Kind；带 KVM 的机器 |
-| V1-6 | 后端是部署级的配置，一次部署只启用一个（D22）。分三条：（a）后端为 `pod` 的安装里，现有原生接口的端到端测试不改即通过，并且不依赖池的任何组件。计划作者假设这就是不改配置时的缺省安装（待定问题 2）；（b）后端为 `pool` 的安装里，创建不产生任何 agent-sandbox 的对象；`AgentRuntime` 在这种安装里不可用，表现与 000-1 定的一致（遗留项，待定问题 7）；（c）WorkloadManager 启动时发现会话存储里有不属于本次部署后端的记录，按 000-10 定的方式拒绝启动或告警。2026-11-25 之前这一条的后半是“创建池会话由开关控制，默认关闭，关闭时不产生新的池会话，已有的池会话仍能被删除和回收”，已被 D22 取代 | 一-12 的前半 | 开发机上的 Kind，后端为 `pod` 和后端为 `pool` 的安装各一遍。其余各条准出标准的证据取自后端为 `pool` 的安装，环境照各条自己写的（V1-4 仍然要带 KVM 的机器）；V1-7 里 Router 一侧的接缝除外，见下一行 |
-| V1-7 | 接缝清单里分给第一版的条目逐条有检查记录。其中可运行验证的：一次创建是从入口到节点适配器的一条 trace，含等待就绪；每次状态变化有一条生命周期事件；指标标签里没有随会话数增长的标识；没有登记的操作被拒绝并留下带主体和原因的日志 | 一-10、一-11 的一部分 | 开发机上的 Kind；带 KVM 的机器。Router 一侧的接缝在后端为 `pod` 的安装里验，池路径上的在后端为 `pool` 的安装里验（D22） |
-| V1-8 | 手工调整池的大小。扩容：先写占位 Pod 的 `/resize`，kubelet 分配之后才向节点应用更大的容量，回读一致之后池才用上新容量。缩容：先向节点应用更小的容量，已承诺量高于目标时推迟，占位 Pod 的 requests 不动；节点应用成功之后才写 `/resize`。节点放不下时扩容被推迟，超时之后回退，常规 Pod 不被驱逐也不被抢占。调整期间已有的沙箱存活 | 阶段二里占位 Pod 热扩容的手工部分（提案 `03-scheduling.md` 第 6 节、`04-placeholder-runtime.md` 第 5 节） | 开发机上的 Kind；带 KVM 的机器 |
-
-第一版明确不包含：快照、模板快速启动、暂停与恢复、流量唤醒；自动调节容量和向常规负载让出；经 Router 的数据面和 E2B；访问令牌的签发与校验；出站网络；多副本并发放置；完整的库存对账；节点压力下的驱逐次序实验（提案最重的一条风险，第一版只如实写明没有验证）。D22 之后还不包含：`pool` 部署里的 `AgentRuntime`，以及对客户的接口在各后端之间的拉齐（遗留项）；带着存量会话换后端；一套部署里同时启用两个后端。
-
-### 第一版的子任务
-
-“环境”一栏：K 是开发机上的 Kind，V 是带 KVM 的机器。“规模”是计划作者的相对判断，不是工期。
-
-| 子任务 | 内容 | 依赖 | 环境 | 规模 |
-|---|---|---|---|---|
-| [`000-1`](subtasks/000-1-contracts-and-seams.md) 接口与数据模型定稿 | 把提案里的示意落成可评审的定义：两个 CRD 的类型、容量接口与节点管理接口的 proto、后端接口与放置接口、部署级的后端设置（D22）、会话记录的新字段、关联键、主体结构、操作注册表与授权决策的签名。不改行为。分两批定稿，见下 | 无；第二批要等 000-5 | K | 中 |
-| [`000-2`](subtasks/000-2-pool-controller-and-placeholder-pod.md) 池控制器与占位 Pod | 池类到池、池到占位 Pod（档 0）的控制器；节俭的 Pod 规格；承载体丢失后的重建；Phase 聚合；finalizer。池类的容量在这里按不可变处理，000-12 放开 | 000-1 | K | 大 |
-| [`000-3`](subtasks/000-3-placeholder-agent-capacity-handoff.md) 容量交接 | `placeholder-agent`：只凭 Pod 对象判定承载体、分配闸门、应用容量并回读、状态与 Lease。节点适配器的骨架与容量接口，先接一个假运行时 | 000-1、000-2 | K | 大 |
-| [`000-4`](subtasks/000-4-placeholder-runtime-noop-shim.md) 占位运行时档 1 | 空操作 shim、RuntimeClass、containerd 的 handler 与安装流程；相关实验 | 000-2；完成验收还要 000-3、000-12 | K | 中 |
-| [`000-5`](subtasks/000-5-kata-runtime-spikes.md) Kata 接入实验 | 不产出上游代码。确定：经 containerd 发放沙箱的做法（先用 runc 当替身，再换 Kata）；选哪种 VMM；用哪一个 containerd；沙箱的 cgroup 放在哪；每个沙箱的开销；沙箱的网络。它的结论是运行时接入的硬闸门 | 无；一部分需要 V | K、V | 中 |
-| [`000-6`](subtasks/000-6-node-adapter-sandbox-lifecycle.md) 节点适配器的沙箱生命周期 | 节点管理接口的创建、查询、列表、删除、池状态流；containerd 加 Kata 的驱动；适配器自己的账本与准入；池级的 cgroup；意图日志与墓碑；身份表；重启后的最小恢复。检查点：用一个命令行工具直接经适配器发放 microVM | 000-1、000-3、000-5 | K、V | 大 |
-| [`000-7`](subtasks/000-7-session-store-v2.md) 会话存储第二版 | 新字段与三个索引；带条件的原子操作；发件箱的结构 | 000-1 | K | 中 |
-| [`000-8`](subtasks/000-8-workloadmanager-backend-interface.md) WorkloadManager 后端接口 | 先把按函数名打桩的测试改成按行为断言，再抽出后端接口，现有逻辑原样成为 `pod` 后端；删除、回滚、垃圾回收、Router 签令牌都经后端接口执行；引入部署级的后端设置，这时只有 `pod` 一个取值（D22，计划作者的建议）。不改行为 | 000-1 | K | 大 |
-| [`000-9`](subtasks/000-9-control-plane-seams.md) 控制面的接缝 | 操作注册表与授权决策的调用点（规则等价于现状）、主体与 trace 上下文从 Router 传到 WorkloadManager、指标与 trace 的埋点骨架、生命周期事件。对外接口不变；有两处有意的变化：没登记的操作被拒绝，Router 的访问日志改成结构化 | 000-1、000-7、000-8 | K | 中 |
-| [`000-10`](subtasks/000-10-pool-backend-and-scheduler.md) `pool` 后端与沙箱调度器 | `pool` 后端与最小的创建事务、最小的调度器、到节点适配器的连接、给后端设置加上 `pool` 这个取值、启动时对别的后端的记录的检查、清空的规程（D22，取代原先的“模板上的后端选择”和“创建开关”）。经原生创建接口发放 microVM | 000-6、000-7、000-8、000-9 | K、V | 大 |
-| [`000-11`](subtasks/000-11-v1-integration-and-acceptance.md) 第一版集成验收 | chart（按后端取舍组件，D22）与节点安装流程、两种安装各一遍的端到端用例、准出标准与接缝清单的核对、已知缺口的说明、给上游的提案更新草稿 | 以上全部和 000-12；000-4 是条件依赖，没有通过时按档 0 验收 | K、V | 中 |
-| [`000-12`](subtasks/000-12-placeholder-pod-resize.md) 占位 Pod 的原地调整 | 池控制器把池类的容量改动下发到各池，并分配操作号。之后是`placeholder-agent` 的调整状态机：扩容先写 `/resize`、等 kubelet 分配、再向节点应用；缩容相反；被推迟时的超时与回退。节点适配器一侧的容量变更与已承诺量检查 | 000-3；档 1 上的验收还要 000-4；真驱动上的用例与 000-6 一起做 | K、V | 大 |
-
-依赖关系，按三条线和一个汇合点读：
-
-- Kubernetes 一侧：000-1A → 000-2 → 000-3 → 000-12；000-2 → 000-4（000-4 不在关键路径上）。
-- 运行时一侧：000-5 的第一段、000-3、000-1B 的草案 → 000-6A；000-5 的第二段、000-1B 冻结 → 000-6B。
-- 控制面一侧：000-1A → 000-7 和 000-8；两者都完成之后 → 000-9。
-- 汇合：000-6 和 000-9 都完成之后 → 000-10；000-10 和 000-12 都完成之后 → 000-11。
-
-其中 000-1A、000-1B 是 000-1 的第一批和第二批；000-6A、000-6B 是 000-6 在开发机的前一半和在带 KVM 的机器上的后一半。000-6 和 000-12 有一组交叉的用例（真驱动上的容量变更），它们在两个子任务共同的检查点和 000-11 里验收，两边都不把对方整项完成当作前提。
-
-关键路径是 000-1、000-2、000-3、000-6、000-10、000-11，其中 000-6 还要等 000-5。000-12 接在 000-3 之后，与 000-6 并行；控制面一侧（000-7、000-8、000-9）也并行，要在 000-10 开工之前完成。000-1 的第一批批准之后，三条线可以并行；000-5 里在开发机做的部分现在就能开始，不等 000-1。
-
-四处不写在上面、但要知道的先后：
-
-- **000-1 分两批定稿。** 第一批是不依赖运行时的部分：两个 CRD、容量接口、会话记录、共用的小包、后端接口。第二批是节点管理接口里与运行时有关的部分：沙箱标识的格式、`generation` 的映射、归属声明、拒绝与超时各用哪个状态码。第二批在 000-5 有结论之后才冻结，免得定出没有人验证过的接口。
-- **000-3 在里程碑 A 里只证明通用机制**，即档 0 加假运行时。真运行时之下 `placeholder-agent` 怎样拿到适配器的 socket，取决于适配器装在哪里，在 000-6 里结合 000-5 的结论落定。
-- **000-12 的 Kubernetes 一侧只需要 000-3 的假运行时**，可以在运行时的实验做完之前完成。真驱动上的那一组用例与 000-6 一起做。
-- **000-6 和 000-10 各有一个内部检查点**，可以分两次提交评审。000-6：先在开发机用 runc 当替身走通发放和容量变更，再换成 Kata。000-10：先是池目录与到适配器的连接，再是创建事务。实施提案时如果仍然过大，再拆出新的子任务编号。
-
-三个里程碑：
-
-| 里程碑 | 含义 | 子任务 | 环境 |
-|---|---|---|---|
-| A | 占位 Pod 的流程走通，含 resize：V1-1、V1-2、V1-8（档 0 加假运行时）、V1-3 | 000-1A、000-2 至 000-4、000-12 的通用检查点 | 只需要开发机上的 Kind |
-| B | 经适配器直接发放：先在开发机用 runc 当替身走通同一条路径，再在带 KVM 的机器上由 Kata 起 microVM；resize 在真驱动上成立 | 000-1B、000-5、000-6、000-12 的真驱动检查点 | 开发机上的 Kind；带 KVM 的机器 |
-| C | 第一版准出：经原生创建接口发放 microVM，V1-1 至 V1-8 | 000-7 至 000-11 | 两种环境 |
-
-里程碑 A 与选哪种 VMM 无关，现在就可以开始。
-
-### 身份与可观测的接缝
-
-要求的原文和用途整理在 [seams.md](seams.md)（I-1 至 I-26，O-1 至 O-26）；出处和理由在内部报告 04（提案摘要）。下表说明每条落在哪个子任务。000-1 负责定义，其余子任务负责落实，000-11 逐条核对。
-
-| 子任务 | 身份 | 可观测 |
-|---|---|---|
-| 000-1（定义） | 主体结构与会话接口携带的内容（I-10）；授权决策的签名（I-11）；节点管理接口里有类型的归属字段和预留字段（I-14、I-15）；会话记录的字段表（I-1 至 I-7） | 关联键集中定义，前缀 `agentcube.`（O-1）；生命周期事件的格式（O-12）；节点管理接口里游标、收尾用量、遥测来源的字段位置（O-19、O-20） |
-| 000-2 | 池控制器没有 `pods/resize` 权限（I-23）；承载体的 UID 由控制器写进池的状态 | 事件只打在池对象上（O-24）；不占用 trace 上下文的注解名（O-11）；指标标签规则（O-2、O-5） |
-| 000-3 | `placeholder-agent` 的权限按提案的表收窄；容量接口的 socket 靠文件权限和对端凭据（I-23、I-24） | 池状态带单调序号（O-18）；记下每次已应用容量的取值与时间（O-21）；占位 Pod 的 UID 经容量接口交给适配器（O-22）；池的量表（O-23）；容量操作的日志带操作号（O-25） |
-| 000-4 | shim 没有任何凭据（I-23） | — |
-| 000-6 | 归属字段写进身份表，并留网络键与运行时化身两栏（I-14、I-16）；不把客户端的 metadata 交给运行时（I-19）；按命名空间取运行时凭据的函数（I-20）；停止流程是有序的步骤（I-21）；节点管理接口的传输凭据可配置，只接受 WorkloadManager 的身份（I-24） | 等待就绪的 span（O-7）；trace 上下文经 gRPC 元数据传播（O-8）；身份表，适配器重启后重建（O-16）；阶段时间戳（O-17） |
-| 000-7 | 会话记录带齐归属、撤销水位、`generation`、令牌等字段（I-1 至 I-7）；主记录只有 WorkloadManager 写（I-8）；带期望值的条件写（I-9） | 创建时的 trace 上下文存进记录（O-10）；事件序号（O-13）；发件箱（O-14）；资源、启动路径、批次等字段（O-15） |
-| 000-8 | 经后端接口执行；未知后端一律拒绝，这是原有的要求。D22 之后计划作者建议把它扩到“记录里的后端不是本次部署启用的那一个”（待定问题 4）；Router 不把调用者的 `Authorization` 透传进沙箱 | — |
-| 000-9 | 操作注册表与决策调用点，在后端接口之前，不论部署启用哪个后端都经过（I-12、I-17；D22 之前的说法是“在后端分叉之前，两条路径共用”）；决策库可以同时链接进 Router 和 WorkloadManager（I-18）；创建之后的令牌签发调用点（I-13）；决策写结构化日志（I-22）；失败只有拒绝一个方向（I-26，关闭认证的部署除外，见 D11） | 基数规则在埋点处执行（O-3）；路由模板作标签、Router 的访问日志改成结构化且不记查询串（O-4）；一次创建是一条 trace（O-6）；是否延续入站的 trace 由配置决定（O-9）；生命周期事件与状态变更同一个原子写入（O-12、O-13）；会话路径不等待远端的遥测端点（O-26） |
-| 000-10 | 池路径不接入 Router 的签名密钥（I-25）；创建请求把主体与归属带到节点 | trace 延续到节点适配器；生命周期事件带阶段耗时 |
-| 000-12 | 只有 `placeholder-agent` 有 `pods/resize` 权限，池控制器没有（I-23） | 每次已应用容量的取值与时间（O-21）；容量操作的日志带操作号（O-25） |
-
-身份与可观测在第一版**完全不做**的部分：访问令牌的签发与校验、策略对象与控制器、沙箱身份、出口代理、审计通道、API key 认证；节点采集层与集群汇聚层、用量记录与分摊、查询服务、trace 存储。
-
-### 验证环境
-
-| 层 | 验什么 | 在哪 |
-|---|---|---|
-| 静态与单元 | 生成代码、lint、单测 | 开发机 |
-| Kubernetes 一侧 | CRD、池控制器、占位 Pod 两档、分配闸门、容量交接与原地调整（假运行时）、后端重构的回归 | 开发机上的 Kind（kind v0.33.0，默认节点 Kubernetes v1.37.0、containerd 2.x） |
-| 经 containerd 发放（替身） | 节点适配器的账本、准入、池级 cgroup、事件；容量变更；`pool` 后端的端到端。沙箱用 runc 起，不是 microVM | 开发机上的 Kind |
-| Kata 的 microVM | 000-5 里需要 KVM 的实验；适配器换成 Kata 之后的发放与 resize；端到端 | 带 KVM 的机器上的 Kind 或单节点集群 |
-
-D22 之后，Kind 上的验证分两种安装：后端为 `pod` 的安装验现有行为不回归，后端为 `pool` 的安装验池的路径。用两个集群还是同一个集群先后重装，由 000-11 定。里程碑 A、B 期间，池的组件装在 WorkloadManager 还没有改动的集群上。计划作者的读法是：那时它们不被任何后端使用，不算两套后端并存；这一点没有问过负责人（待定问题 12）。
-
-开发机能做的比第一稿多。节点适配器调的是 containerd 的接口，用哪个运行时只是一个名字，所以开发机可以先用 runc 把发放、准入、容量变更这条路径走通，换成 Kata 时改的是配置。这一点是分析，由 000-5 在开发机的实验确认。
-
-开发机不能做的是让 Kata 真的起一台虚拟机。开发机没有 `/dev/kvm`，CPU 没有虚拟化标志；Kata 要求 `/dev/kvm`，它自己的仓库里没有纯软件模拟的路径。带 KVM 的机器的要求：x86_64 或 arm64 的 Linux；`/dev/kvm` 可读写（裸金属，或开了嵌套虚拟化的虚拟机）；cgroup v2；containerd 2.x；至少 4 个 CPU、12 GiB 内存；选 Firecracker 时还要给 containerd 配 devmapper 快照器。
-
-V1-4 的正式证据要求沙箱确实是 Kata 起的 microVM，并且它的进程在池所在的 Kubernetes 节点上。用 runc 当替身的结果只能证明路径，不能当作 V1-4 的证据。
-
-**像开发机这样没有 KVM 的虚拟机。** 这类机器上要起 microVM，只有 PVM 一条路。PVM 是 KVM 的一个厂商模块，不需要硬件虚拟化，装上之后节点上就有 `/dev/kvm`。2026-11-24 读了 PVM 项目的文档和测试脚本（没有运行），结论是：
-
-- **Kata 在这类机器上有路。** PVM 项目写明它是为了在没有硬件虚拟化的情况下支持 Kata 而做的；它发布宿主模块包时的测试包含 Kata 配 QEMU、Dragonball、Cloud Hypervisor，经 containerd 发起，不经 CRI。条件是宿主装 PVM 的内核模块并重启、guest 内核换成带 PVM 支持的那一个。Firecracker 不在它测过的 Kata 组合里。
-- **没有在这类机器上验证过。** 现成的模块包对应的内核版本与开发机不同；PVM 项目说 AMD 的机器要另外取证，开发机是 AMD 的虚拟机。
-- **Kata 不行时看 kuasar（负责人 2026-11-24 的要求），但 kuasar 在这类机器上的处境更差。** kuasar-sandbox 的仓库里检索不到 PVM；它自带的 guest 内核是 6.1，PVM 的 guest 支持只有 6.6、6.7、6.12；还要改它的代码去限制 guest 的地址宽度。开源的 Kuasar 同样没有 PVM 的记录。所以先分清是这类机器跑不了 PVM，还是 Kata 的问题，再决定要不要为 kuasar 做移植。
-
-这些实验（E0、E1 和之后的判断次序）在 000-5 里。它们要换内核并重启，本计划不在开发机上做，理由见 [gap-analysis.md](gap-analysis.md) 第 4.2 节；只在另一台可丢弃的虚拟机上做，并且要先得到负责人的同意。2026-11-25 有了这样一台虚拟机，只读的评估记在 000-5 里。同一天负责人批准之后在它上面做了 PVM 的五个实验，结果如下，都是在那一台 AMD 的云主机上测到的，记录在 000-5 里：
-
-- E0，宿主：通过。Ubuntu 的 `6.8.0-139` 内核加 PVM 项目的模块包，有 `/dev/kvm`，Docker 和 Kind 可用。
-- E1，Kata：通过。Kata 4.2.0 配 QEMU、Dragonball、Cloud Hypervisor 都起得了沙箱，各十次创建、执行、删除全部成功。创建一个沙箱 6.5 到 8 秒，没有调过。只测了 containerd 这一层，没有经过 Kubernetes。
-- E2，CubeSandbox 在同一个宿主上：不通过。它自带的 PVM guest 内核在这个宿主上一启动就复位。
-- E3，CubeSandbox 在它自己的 PVM 宿主内核上：通过。从模板建沙箱 79 到 99 毫秒，十次全部成功。
-- E4，对照：启动参数相同时，这两个宿主和这两个 guest 内核只有原配的组合起得来，换过来 guest 就复位（用两个 VMM 直接启动 guest 内核测的）。在 CubeSandbox 的宿主内核上，Kata 把 guest 内核换成 CubeSandbox 的之后，Dragonball 和 Cloud Hypervisor 起得了沙箱。
-
-所以在这类机器上，Kata 和 CubeSandbox 都能靠 PVM 运行，各自要配它那一边的宿主和 guest 内核；为什么不能换着配没有查，每边只测了一个版本。Kata 照 PVM 项目的做法，用发行版的内核（要是模块包对应的那个版本，并带 `nokaslr` 启动）加一个模块包；CubeSandbox 测过的可用做法是换成它自己的宿主内核。两者在同一个宿主上并存不是需求：2026-11-25 负责人说明不需要并存，以后同一个节点上也只放一种运行时（D21）。E4 里顺带测到的一种并存的搭法（用 CubeSandbox 的宿主内核，Kata 改用 CubeSandbox 的 guest 内核）只作记录，不再追。后续的开发和第二段的实验用 Kata 的那一种宿主。
-
-### 第一版的引导与连接
-
-本节说的都是后端为 `pool` 的安装（D22）。从 WorkloadManager 到节点上的 microVM，中间有几样东西要有人提供。第一版允许手工安装，不做自动轮换，但每一样都要有明确的提供方和验收。
-
-| 事项 | 第一版怎样提供 | 怎样使用 | 子任务 |
-|---|---|---|---|
-| Kata 与 VMM | 运维在节点上安装 Kata 的一个固定版本和选定的 VMM；选 Firecracker 时还要配 devmapper 快照器 | 节点适配器经 containerd 以 Kata 的运行时名字创建沙箱 | 000-5 给出步骤；000-11 写进安装说明 |
-| containerd | 用 kubelet 的那一个还是专用的实例，由 000-5 定（D19）。适配器用自己的 containerd 命名空间，kubelet 看不到这些沙箱 | 适配器连 containerd 的 socket；连不上就拒绝启动 | 000-5、000-6 |
-| 节点适配器的服务端证书、WorkloadManager 的客户端证书、信任根 | 文件形式的证书，由运维或集群里已有的签发方提供 | 适配器只接受 WorkloadManager 的客户端身份，不是任何同一个 CA 签的证书；WorkloadManager 校验适配器证书里的节点身份。基线的 `pkg/mtls` 只校验证书链，身份校验要新加 | 000-6（服务端）；000-10（客户端）；000-11（安装说明） |
-| 节点适配器的地址 | `placeholder-agent` 把适配器的监听地址写进池的状态 | 沙箱调度器从池的状态发现并连接 | 000-3（写入）；000-10（发现与连接） |
-| 网络路径 | WorkloadManager 的 Pod 要能连到节点上适配器的监听地址 | — | 000-5 确认；000-10 验收 |
-| 容量接口的 socket | 宿主机上的 Unix socket，靠文件权限和对端凭据保护 | `placeholder-agent` 连接它 | 000-3（Kind 上的通用做法）；000-6（真运行时之下落定） |
-| 沙箱的镜像 | 第一版的模板就是 OCI 镜像。预先拉到节点上还是按需拉取，由 000-5 定 | 创建请求经模板上的字段引用它 | 000-5、000-11 |
-| 沙箱的网络 | 节点适配器为每个沙箱准备网络命名空间。第一版只要求从节点上能访问沙箱。往命名空间里接什么还没有定（D20）：候选是适配器调 CNI 插件，或者用 kuasar-sandbox 的 connector | — | 000-5 给出做法；000-6 落实 |
-| 执行命令的验证 | 节点上的工具经 containerd 在沙箱里执行一条命令 | 不经 Router | 000-6、000-10、000-11 |
-
-### 后续版本的候选子任务
-
-编号在该版开工时分配。第一版的结果会改变下面的内容，所以这里只到“做什么”的粒度。
-
-**第二版：数据面与 E2B 核心档。** 仍然面向受控的环境（D16）。
-
-| 候选 | 内容 | 开工前要有的结论 |
-|---|---|---|
-| 节点上的数据入口与 Router 的转发 | Kata 不带数据入口，要自己建：按沙箱标识把请求转到沙箱的地址，校验访问令牌 | 传输保护（ND-4）；数据入口放在节点适配器里还是单独的部件；沙箱网络取 connector 时，入口经它分配的浮动地址进沙箱（D20） |
-| E2B 监听器核心档与 API key | 创建、查询、列表、删除、超时、connect；带 E2B 守护进程的沙箱镜像 | 与上游 #520、#275 的关系；API key 的存储（PD-6） |
-| 访问令牌与各后端上的所有者规则 | 绑定沙箱与 `generation` 的令牌、撤销水位；所有者规则扩到池路径 | 认证与授权是否收紧（D11）；实验 KE-Z3 |
-
-**第三版：阶段一收尾。** 其中“按节点身份限制状态写入”和“适配器重启后的对账”是向多节点或多租户环境开放的前提，要排在开放之前。
-
-| 候选 | 内容 |
+| The placeholder Pod's requests are bookkeeping; the kernel does not limit sandboxes by them. If the ledger is wrong, node pressure evicts ordinary Pods | Per-pool parent cgroup with a limit equal to the pool size. Whether it holds under node pressure is **not verified in phase 1** and is stated as a known gap; a node-pressure experiment is planned for phase 3 |
+| Charging too little. Kata's default VM memory is 2048 MiB and is not pre-allocated | Measure per-sandbox overhead before the node adapter is built; charge declared size plus fixed overhead; keep the charge until host resources are confirmed free |
+| In-place resize is deferred or infeasible; newer Kubernetes versions may preempt for a deferred resize | The placeholder PriorityClass never preempts; a deferred grow times out and rolls back; a deferred shrink leaves the Pod untouched; an operator can cancel or retry a stuck operation |
+| Kata has only create and delete; every create is a cold start | Accepted for phase 1. The node management interface stays runtime-neutral; evidence for a snapshot-capable runtime is gathered during phase 2 |
+| One backend per deployment: no `pod` fallback inside a `pool` deployment | Phase 1 `pool` deployments are for verification only; API parity is tracked as an open item |
+| Backend setting changed, or old version started, while sessions of the other backend exist | Startup check, a drain procedure with a verification step in the installation guide, and a mixed-version test. How "stop creating" is enforced during a drain is not defined yet, so this mitigation is incomplete |
+| The Workload Manager crashes after the node accepted a create | Pending record written first; failure and restart cases are part of acceptance |
+| The backend refactoring touches the files that change most upstream, and current unit tests patch internal functions by name | Rewrite those tests to assert behavior first, then extract the interface; do it early |
+| The node components of all nodes share one identity; recovery after a node adapter restart is minimal | Accepted for the controlled environment of phases 1 and 2; hardening comes before opening to many nodes or tenants |
+| KVM-capable test machines may be unavailable | The Kubernetes side runs on Kind without KVM, and the containerd path is expected to (with runc as a stand-in). Kata has been shown to start on a host without hardware virtualization by using PVM (one machine, one CPU model; see [Test Plan](#test-plan)) |
+| Reviewers may prefer both backends in one deployment | The constraint is on deployment, not on the backend interface, which does not assume a single backend |
+
+## Test Plan
+
+**Done so far.** Five runtime spikes on one disposable cloud VM (AMD, no nested
+virtualization), each run once. None of them went through Kubernetes. PVM is a
+KVM vendor module that provides `/dev/kvm` without hardware virtualization.
+
+| Spike | Result |
 |---|---|
-| 对账与围栏 | 完整的库存对账、孤儿清理、世代标记、到期动作、适配器重启后的对账 |
-| 多副本放置 | 多个 WorkloadManager 副本并发创建到池满；乐观提交与在途量 |
-| 运行时一致性测试 | 接入契约逐条核对；池状态与沙箱事件的订阅 |
-| 可观测补齐 | 指标清单、汇聚层配置、生命周期事件的转发 |
-| 池的运维加固 | PodDisruptionBudget、节点排空、按节点身份限制状态写入、换成 Volcano 绑定后的回归、节点压力实验 |
-| agent-sandbox 的 CRD 可选 | 没有这些 CRD 的集群里 WorkloadManager 能启动。D22 之后这一条与第一版有关：`pool` 部署不用 agent-sandbox。第一版是照旧装上这些 CRD 不用，还是提前做成可选，由 000-8、000-11 的实施提案定（待定问题 6） |
+| PVM host (stock distribution kernel plus the PVM module package) | `/dev/kvm` present; Docker and Kind work |
+| Kata 4.2.0 on that host with QEMU, Dragonball and Cloud Hypervisor, driven through containerd | Ten create, exec and delete rounds each, all passed; 6.5 to 8 s per create, untuned |
+| CubeSandbox on the same host | Failed: its guest kernel resets at boot |
+| CubeSandbox on its own PVM host kernel, through its own API | Passed; 79 to 99 ms per create from a template |
+| Cross-check: guest kernels booted directly on both hosts | Only the matching pairs boot |
 
-**第四版及以后**按提案 `roadmap.md` 的阶段二至四。提案自己指出阶段二最重。
+Records are under [experiments/](experiments/README.md) (in Chinese).
 
-第四版有三个硬前提，留字段解决不了，取证要提前到第二版的时间里做：
+**Planned layers.**
 
-- **一种带快照的运行时。** 暂停恢复、快照、流量唤醒、模板快速启动，Kata 都没有。候选是 kuasar-sandbox、CubeSandbox，或者等 Kata 上游的提案合入。它经同一套节点管理接口接入，作为第二种驱动。按 D22，它是另一种部署（形态 C），不与 Kata 装在同一套部署里；一套 Kata 的部署要用上这些能力，只有清空会话之后换成形态 C 的部署这一条路。按待定问题 1 的假设，取证要另起一个集群。
-- **出站流量怎样归到单个沙箱。** Kata 没有出站策略的机制，要在节点上自己做。沙箱网络取 connector 时，端口由入口设备认定，guest 伪造不了，可以作归属的键；但键会随端口回收而复用，策略和有状态的 NAT 它也不做，出口代理或外部网关仍然要有（D20）。
-- **可靠的计量需要不丢的状态转换时间点。** containerd 的事件流够不够用，要取证。
-
-第四版内部的次序：自动调节建在第一版的手工调整之上，租户并发上限和“只给建议”的调节模式先于自动调节；暂停与恢复先于回收，并且都在带快照的运行时接入之后；出站归属的绑定先于凭据注入；可靠的状态转换链路先于计量。
-
-**遗留项：对客户的接口在各后端之间拉齐（D22）。** 排进哪一版、由谁来排，没有定（待定问题 13）。内容：`AgentRuntime` 在 `pool` 部署里怎样支持；`CodeInterpreter` 的字段在各后端下的语义；创建响应、错误、就绪语义上的差别；SDK 和 CLI 怎样得知这次部署的后端和它的能力。起点是 000-1 给出的字段语义对照表和第一版说明里列出的差别（待定问题 7、8、11）。
-
-## 待决定事项
-
-“建议”是计划作者的建议。“挡住”指不定下来哪个子任务不能开工或要返工。已在 2026-11-24 确认的有：D1、D9、D14、D17，以及 D8 里“必要组件在 agentcube 仓库”这一点；2026-11-25 确认的有 D21、D22。其余里面 D2、D3 最先需要；D22 带出来的待定问题 1、2 会挡住 000-1 的第一批。
-
-| # | 事项 | 建议 | 挡住 |
-|---|---|---|---|
-| D1 | 首个运行时（提案的 ND-1） | **已确认：containerd 加 Kata，VMM 由实验定**（Firecracker、Cloud Hypervisor、Dragonball）。第一阶段放弃快照管理这一类能力。Kata 要 KVM，所以第一版不支持没有 KVM 的宿主 | — |
-| D2 | 验证机器 | 提供一台带 KVM 的机器，用来验证 Kata 的 microVM。开发机验 Kubernetes 一侧和用 runc 当替身的发放路径，不换内核。拿不到带 KVM 的机器时，另一条路是在一台与开发机同规格、可丢弃的虚拟机上试 PVM 加 Kata（000-5 的 E0、E1）；要不要做、这样的证据能不能算第一版的准出，由负责人定。2026-11-25 负责人提供了一台可丢弃、可以换内核的虚拟机；它没有 KVM，不是这里说的带 KVM 的机器，第一段的实验和 E0、E1 可以在它上面做，评估见 000-5。E0、E1 已做完并通过：这台机器换到 PVM 的宿主之后，Kata 4.2.0 起得了沙箱（只测到 containerd 这一层）。所以第二段的实验（KB-x）现在有一台可以做的机器；它的证据能不能算第一版的准出，仍然由负责人定。2026-11-25 负责人看到结果之后说明“能够支持我们后续开发就行”。读作（假设）：后续的开发和第二段的实验就在这台机器上做，用 Kata 的那一种宿主；算不算第一版的准出这句话没有明说，仍然待定 | 里程碑 B、C 里与 Kata 有关的部分 |
-| D3 | 第一版“发放”的口径 | 经 AgentCube 原生创建接口发放；命令执行经 containerd 验证；Router 数据面与 E2B 放第二版 | 000-7 至 000-11 的范围 |
-| D4 | 第一版是否包含档 1（KD-P1） | 包含，但不在关键路径上；实验不过就以档 0 准出 | 000-4 |
-| D5 | 谁绑定占位 Pod（KD-S3） | `schedulerName` 做成池类的字段，第一版默认留空，即 kube-scheduler；不用 NodeShard；换成 Volcano 的回归放第三版。这比提案“默认 agent-scheduler”的建议保守，原因是它还是 Alpha，现有端到端环境也不装 Volcano | 000-2 |
-| D6 | 承载体（PD-1） | 经 API server 创建的普通 Pod。这是对 2026-11-22 那次讨论的读法：占位 Pod 对 Kubernetes 就是一个普通 Pod，只用于记账 | 000-2 |
-| D7 | 命名（PD-7） | API 组沿用 #431 的 `sandboxpool.agentcube.volcano.sh`，对象名 `SandboxPoolClass`、`SandboxPool`；字段不带 `nodeCtl`；标签与 finalizer 的前缀用 `agentcube.volcano.sh` | 000-1 |
-| D8 | 代码位置与打包（ND-3、KD-A7） | **已确认：必要组件在 agentcube 仓库里维护。** 其余仍是建议：池控制器是独立的二进制和 Deployment；`placeholder-agent` 是 DaemonSet；shim 放在单独的 Go 模块里；节点适配器装在哪里由 000-5 的实验定。D22 之后，计划作者的读法是池控制器、`placeholder-agent`、节点适配器只属于后端为 `pool` 的部署；开发期间例外，里程碑 A、B 时它们装在 WorkloadManager 还没有改动的集群上。池的组件先有自己的安装开关（000-2），chart 的后端取值由 000-8 引入，两者由 000-11 绑到一起（待定问题 2、6、12） | 000-1 |
-| D9 | sandbox-pool 怎样用 | **已确认：源码可以复用，但不是要求。** 按组件取舍，见“sandbox-pool 的复用：按组件取舍”一节；出处记在各子任务里。它没有 LICENSE 文件，负责人的确认就是复用的依据 | — |
-| D10 | 最低版本（提案没有给编号，OQ-43） | Kubernetes 1.35、containerd 2.0。原地调整自 1.35 起稳定，第一版就要用。1.35 与 1.37 在调整不成功时的表现不同，000-12 在两个版本上各做一遍；1.35 上不通过就把最低版本提高到通过的那个。另有两条安装前提：池所在的节点不启用 swap；池命名空间里没有会注入默认 limits 的 LimitRange | 000-2、000-4、000-12 |
-| D11 | 认证与授权的规则 | 第一版不收紧，口径如下。认证被配置关闭时，认证中间件产生一个明确的匿名主体，规则照现状放行。认证开启而主体缺失或无效，或者可信上下文缺失（例如自称来自 Router 的请求没有通过 Router 的身份校验），拒绝。请求头里携带的主体只在调用方被认证为 Router 时才可信。`admin` 字面量旁路、WorkloadManager 的删除接口不检查所有者，都保留。也就是说，关闭认证的部署在第一版不满足“没有主体即拒绝”，记为已知缺口。新增的有意变化只有“没登记的操作被拒绝”。是否收紧放到第二版单独批准 | 000-9 |
-| D12 | 向上游提交的方式 | 开发在 fork 的任务分支上。#431 没有批准，而设计在承载体和调整方式上已经与它的正文不同，向上游提代码之前要先更新提案。是否对外发布、何时发布由负责人定 | 对外的节奏，不挡开发 |
-| D13 | “不能丢”的记录落在哪里（KD-A9） | 会话存储的发件箱 | 000-7 |
-| D14 | sandbox-pool 的源码放在哪里 | **已确认。** 它的源码可以在内部工作区保留并维护；AgentCube 需要的组件不留在那里，都在 agentcube 仓库 | — |
-| D15 | 第一版是否超分（ND-6） | 不超分。账本归节点适配器：每个沙箱按声明规格加固定开销记账，总和不超过池的大小。Kata 自己不做节点级的记账。是否超分随第四版的自动调节一起定 | 000-6，以及 V1-5 |
-| D16 | 第一、二版的适用范围 | 受控的环境：单个或少量可信的节点，不对多租户开放。下列已知缺口在这个范围内接受：所有节点的 `placeholder-agent` 共用一个身份；认证与授权没有收紧；适配器重启后只有最小恢复；节点压力下的行为没有验证。向多节点或多租户开放之前，先完成第三版里对应的加固。D22 之后再加一条：第一版的 `pool` 部署不支持 `AgentRuntime`，也没有经 Router 的数据面，只用来验证，不对客户提供服务 | 第二、三版的次序 |
-| D17 | 第一版 resize 的范围 | **已确认：手工调整。** 改池的期望容量，占位 Pod 原地扩缩，节点一侧跟着生效。自动调节和向常规负载让出在第四版 | — |
-| D18 | 沙箱的 cgroup 放在哪 | 节点适配器为每个池建一个父 cgroup，上限等于池的大小，沙箱都放在它下面；resize 时同步改上限。这样占位 Pod 的容量不只是记账，内核也据此限制。做法是否成立由 000-5 确认 | 000-5、000-6、000-12 |
-| D19 | 用哪一个 containerd | 由 000-5 定。选 Firecracker 时要 devmapper 快照器，改 kubelet 的 containerd 配置会碰到常规负载，这种情况下建议另起一个专用的实例 | 000-5、000-6 |
-| D20 | 第一版的沙箱网络用什么做（讨论材料里形态 B 的网络） | 由 000-5 定（KA-7、KB-7）。候选：适配器调 CNI 插件；kuasar-sandbox 的 connector，用它的 veth 端口。取 connector 的好处是寻址和网络身份可以与 kuasar-sandbox 用同一套，即浮动地址、管理面和 GENEVE 的端口定位；数据入口仍要自建，归属的键会随端口回收而复用，代数要由适配器管，够不够用没有核实。代价是节点上多一个要 root 和 eBPF 的部件，每个交换机最多 4096 个端口；要出站还要一块专用的上联网卡和外部网关；它的 eBPF 程序是 GPL-2.0-only。Kata 配 connector 没有人验证过：上游写明的集成途径是 TAP 描述符的交接，Kata 走不了，只能走 veth 端口。第一版只要求节点上可达，不取决于这一项 | 000-6 的网络部分；第二版的数据入口 |
-| D21 | 一个节点上能不能有多种发放沙箱的运行时 | **已确认（2026-11-25）：不要。同一天被 D22 加强。** 一个节点只装一种。D21 记下来时还有三句话，后来被 D22 改了，照录在这里：（1）“以后接入带快照的运行时，放在另外的节点上，由池类的节点选择器区分”，现在是另一套部署；（2）“‘池类上要不要有用哪种运行时的字段’这个问题，前提变成运行时由池类选中的节点决定，是否还要一个显式的字段由 000-1 的实施提案定”，现在见待定问题 2、14；（3）“节点适配器的接口仍然保持与运行时无关：那是为了不同的节点可以用不同的驱动”，现在是为了不同的部署可以用不同的驱动。没有变的：000-5 不再追 Kata 与 CubeSandbox 并存的搭法；节点适配器只有一个驱动，不做按沙箱选驱动（000-6） | — |
-| D22 | 一次部署能不能同时运行多套后端 | **已确认（2026-11-25）：不能。** 设计目标是支持多个后端，但一次部署只运行一套。负责人定的三点：（1）范围是整套数据面，一次部署在 `pod`、`pool` 加 Kata、`pool` 加带快照的运行时里取一种；WorkloadManager 只启用一个后端，后端是部署级的配置。（2）对客户的接口要在各后端之间拉齐；`pool` 部署里的 `AgentRuntime` 记为遗留项。（3）不支持带着存量会话换后端：切换之前先清空，启动时发现别的后端的记录就拒绝或告警。**以下是计划作者据此的处置，不是负责人的原话：** 按模板选后端、创建开关、原来的 V1-6、“关掉开关之后仍要处理存量的池会话”这四处被取代；第一版的 `pool` 部署只用来验证。负责人没有回答的问题列在本节末尾的“D22 带出来的待定问题”里 | 000-1、000-8、000-10、000-11 的范围 |
-
-下列事项按提案的建议先做，不需要现在决定：占位 Pod 不用 `hostNetwork`（KD-P4）；沙箱调度器做成 WorkloadManager 进程内的库（KD-S2）；占位 Pod 的优先级类不超过 1e9 且不抢占别人（KD-S5）；适配器的地址经池的状态发现（PD-8）；属性前缀 `agentcube.`（KD-O7）；是否延续客户端的 trace 做成配置（KD-O8）。模板是扩展现有的 `CodeInterpreter` 还是新增一个模板对象（PD-5），在 000-1 里定：`AgentRuntime` 的模板是完整的 PodSpec，`CodeInterpreter` 的 `warmPoolSize` 会驱动 Kubernetes 的 warm pool。D22 之后模板上不再有后端的选择；这些字段在 `pool` 部署里各是什么意思，由 000-1 给出对照表（待定问题 8）。
-
-### D22 带出来的待定问题
-
-D22 定了方向，下面这些它没有回答。“建议”是计划作者的建议，都没有验证过。子任务的说明里有几处已经照这些建议写了，都标了“建议”或问题的编号；问题定下来之前，那些句子不算数。归到子任务的，在那个子任务的实施提案里定，提案照例要负责人批准。1、13 要负责人直接定；2 里的缺省值、12 的后一问现在是按假设写的，也请确认。1 和 2 会挡住 000-1 的第一批。
-
-| # | 问题 | 建议 | 归谁 |
-|---|---|---|---|
-| 1 | “一次部署”的单位是一个集群，还是一次 chart 的安装；同一个集群里能不能装两套后端不同的 AgentCube。CRD 是集群级的 | 一个集群一套（现在按这个假设写） | 负责人定 |
-| 2 | 后端的设置放在哪，取值有几个，缺省取什么，装好之后能不能改；一套 `pool` 的部署用哪种运行时，在哪里声明 | chart 的一个值，传给 WorkloadManager、Router 和各控制器；取值 `pod`、`pool`，缺省 `pod`（现在按这个假设写）；`pool` 时另有一项声明期望的运行时；改它就是换后端，要先清空 | 000-1 定义；000-8 引入设置和 chart 的值，先只有 `pod`；000-10 加上 `pool`；000-2 给池的组件一个自己的安装开关；000-11 汇总 chart，把两者绑到一起 |
-| 3 | 启动时发现别的后端的记录：拒绝启动，还是告警之后继续。拒绝能挡住误切换，但也挡住了经这套部署去删除；告警能继续服务，但另一套后端留下的 Pod 或 microVM 没有人管 | 拒绝启动，并在错误信息里说明要回到原来的后端去清空 | 000-10；怎样查出这些记录归 000-7 |
-| 4 | 运行期间遇到别的后端的记录时，删除、垃圾回收、Router 的转发各怎样处理；没有 `backend` 字段的旧记录在 `pool` 部署里算不算别的后端 | 与现在对未知后端的要求一样：拒绝并告警，不处理。旧记录按 `pod` 算，所以在 `pool` 部署里算别的后端 | 000-8、000-7 |
-| 5 | 清空的规程：停止创建、等待或删除存量会话、核对没有留下的对象（agent-sandbox 的对象和 warm pool 的 Pod；池、占位 Pod、没有记录的 microVM）。原来的创建开关去掉之后，要不要一个“只删不建”的排空状态。会话最长时间的缺省值是 8 小时，清空是等到期还是强制删除。换后端之前能不能先把池建好：占位 Pod 会占住容量 | 要排空状态，做成与后端无关的；它在 000-8 的结构里要留位置，所以最迟在 000-8 的实施提案里定。核对的步骤写进安装说明，并有验收 | 000-8（结构）、000-10（规程）、000-11（安装说明与验收） |
-| 6 | `pool` 部署里还装不装 agent-sandbox 的 CRD 和控制器，`pod` 部署里装不装池的 CRD。agent-sandbox 的 CRD 缺失时 WorkloadManager 的表现没有验证过。chart 里放在 `crds/` 目录下的 CRD，Helm 是无条件安装的 | 先查清现状再定；目标是每种部署只装自己用的 | 000-8、000-11 |
-| 7 | `pool` 部署里的 `AgentRuntime`（遗留项）在第一版怎样表现：创建时报错，对象上给出状态，还是两者都有 | 明确地报不支持，两处都给 | 000-1 定，000-10 实现 |
-| 8 | `CodeInterpreter` 的字段在 `pool` 部署里各是什么意思：`warmPoolSize`、`authMode`（缺省是 `picod`）、`runtimeClassName`、镜像拉取凭据、标签与注解。缺省的 `picod` 不能一律拒绝，否则现有的对象全部不可用 | 给出一张各后端下的字段语义对照表，它也是“拉齐”的起点 | 000-1 |
-| 9 | 模板上没有选择字段之后，一次创建落到哪个池类 | 按池类允许的命名空间，或者一个缺省的池类 | 000-1、000-10 |
-| 10 | 第一版的 `pool` 部署里 Router 转发不了任何会话。它部署不部署，持不持有签名密钥（I-25） | 照常部署；对池会话的调用返回明确的“未支持”；不接签名密钥 | 000-10、000-11 |
-| 11 | 第一版里各后端之间看得见的差别有哪些，哪些接受为遗留，哪些现在就要定。已知的有：`AgentRuntime`；经 Router 的调用；PicoD 与 `authMode`；warm pool；创建响应里的 `kind`；放不下时立即报“无容量”还是等待；就绪的语义；镜像拉取凭据；E2B；生命周期事件是否启用 | 第一版在说明里逐条列出，不解决 | 000-1、000-11 |
-| 12 | 持续集成和 Kind 上怎样覆盖两种后端：两个集群，还是先后重装。里程碑 A、B 期间池的组件装在后端仍是 `pod` 的集群上，算不算违反 D22 | 两个集群，互不影响。里程碑 A、B 的装法不算违反：那时池的组件不被任何后端使用 | 000-11；后一问要负责人确认 |
-| 13 | 后续版本的能力各适用于哪种部署：快照一类只在形态 C 的部署里有；出站归属和计量在 Kata 的部署里还做不做。遗留项（对客户的接口拉齐）排进哪一版 | — | 负责人定，第二版开工之前 |
-| 14 | 怎样发现装错了：一套部署里各节点的运行时不一致，或者与部署声明的不一致。要不要一条验收 | WorkloadManager 的池目录拿部署声明的运行时，核对各节点适配器报告的运行时；要验收 | 000-6、000-10 |
-| 15 | 向上游怎样说明。#431 的评审问过池与现有 warm pool 路径是并存还是替代，D22 的回答是按部署二选一；D22 也与内部提案“在两个 CRD 上加后端选择字段”的做法不同 | 写进给上游的提案更新草稿 | 000-11；发布按 D12 |
-| 16 | 滚动升级期间各副本的后端设置不一致怎么办；版本升级和换后端能不能在同一次变更里做 | 不能一起做；设置与已在运行的副本不一致时，后启动的副本拒绝启动 | 000-10、000-11 |
-| 17 | “一种运行时”算不算到 VMM：一套 Kata 的部署里各节点能不能用不同的 VMM。开发和持续集成里的 runc 替身算不算一种运行时 | VMM 也要一致；runc 替身只在开发和持续集成里用，不算 | 000-5、000-6 |
-
-## 风险
-
-| # | 风险 | 应对 |
+| Layer | What it covers | Where |
 |---|---|---|
-| 1 | 拿不到带 KVM 的机器，Kata 的 microVM 无法验证 | 里程碑 A 和用 runc 当替身的路径不受影响。另一条路是在可丢弃的虚拟机上试 PVM 加 Kata（000-5）：有 PVM 项目一侧的依据；2026-11-25 在一台 AMD 的云主机上测过：PVM 的宿主起得来（E0），Kata 4.2.0 在上面起得了沙箱（E1）。只有一台机器、一款 CPU，只测到 containerd 这一层。它不通过时，kuasar 不是现成的退路：kuasar 没有 PVM 的支持，要重编 guest 内核并改代码 |
-| 2 | Kata 只有创建和删除。暂停恢复、快照、模板快速启动、流量唤醒以后都要靠第二种运行时或 Kata 上游 | 这是第一阶段已经接受的取舍。节点适配器的接口保持与运行时无关；没有的能力如实声明为没有；第二种运行时的取证提前到第二版的时间里做。按 D22，用上第二种运行时意味着换成另一种部署；按待定问题 1 的假设，取证要另起一个集群 |
-| 3 | 账本、准入、每个沙箱的开销、沙箱的网络都要节点适配器自己做。Kata 里 VM 的默认内存是 2048 MiB 且不预分配，记少了会超出池 | 000-5 量每个沙箱的实际开销；账本按声明规格加固定开销；池级的父 cgroup 兜底（D18） |
-| 4 | Kata 里各种 VMM 差别大。Firecracker 是功能最少的组合：它的运行时类在已弃用的 Go runtime 上，要自己配 devmapper，内存不能热增减 | VMM 由 000-5 的实验定，比较启动时延、每个沙箱的开销、安装成本和维护状态 |
-| 5 | 原地调整被推迟或不可行；Kubernetes 1.38 起调度器对被推迟的调整默认会抢占；缩容时已承诺量高于目标 | 000-12：优先级类不超过 1e9 且不抢占别人；扩容被推迟时超时回退，被判为不可行时直接回退；缩容被推迟时占位 Pod 的 requests 不动。第一版没有容量调节器，卡住的操作靠一个人工入口撤销或重试。提案的实验 KE-P3、KE-S6 在开发机上的 Kind 上先做，1.35 和 1.37 各一遍 |
-| 6 | 后端接口的重构落在上游改动最频繁的文件上，现有单测按函数名打桩 | 000-8 先改测试再改代码；尽早做，缩短与上游分叉的时间 |
-| 7 | sandbox-pool 是原型：没有端到端验证，文档与代码多处不一致，代码里带着三个与提案相反的假设。移植时容易把这些一起带进来 | 只移植与需要吻合的部分；每个子任务列出“取什么、不带什么”；以源码为准，不以它的文档为准；移植来的行为同样要过子任务的验收 |
-| 8 | 占位 Pod 的 requests 只是记账，内核不据此限制沙箱；账本守不住时，节点压力下被驱逐的是常规 Pod | 第一版的应对是池级的父 cgroup（D18）。它守不守得住、节点压力下 kubelet 驱逐谁，第一版不验证，在说明里写明；第三版做节点压力实验 |
-| 9 | 提案的接口都是示意，有七条未决问题直接卡住第一版 | 000-1 集中定稿；清单见 [gap-analysis.md](gap-analysis.md) 第 3.4 节 |
-| 10 | 回滚到旧版本，或误启动一个旧的 WorkloadManager 副本：旧的垃圾回收会删掉池会话的记录而不销毁 microVM。后端的设置只管这个版本自己，管不了旧版本怎样对待已有的记录 | 回滚到不认识池后端的版本，等于换后端：先停止创建并清空池会话，确认为零之后才回滚（D22 的清空规程）。“停止创建”靠什么做到，是排空状态还是先摘掉入口，还没有定（待定问题 5）；定下来之前这条应对是不完整的。原先的应对是“关掉创建开关之后仍然能删除和回收池会话”，随创建开关一起被 D22 取代。做新旧版本交叉的测试。更强的办法是让池会话不进旧垃圾回收读的那两个索引，在 000-7 里评估 |
-| 11 | Kata 的安装、证书、适配器地址、网络路径这条引导链路第一版靠手工安装 | “第一版的引导与连接”一节逐项指定了提供方和验收；000-11 的安装说明要让另一个人照做能走通 |
-| 12 | WorkloadManager 在节点已经受理创建之后崩溃，留下没有记录指向的 microVM | 000-10 在每次向节点提交之前先把目标节点、池、标识写进记录；失败与重启的用例进验收 |
-| 13 | 没有模板快照，每次创建都是冷启动 | 第一版只记录启动时延，不设指标。要快速启动时，在 Kata 里换成带模板的 VMM，或者换成带快照的运行时的部署（D22） |
-| 14 | 承载体长期恢复不了：占位 Pod 的预留没有了，沙箱还在。提案要求限期排空，原先指望节点栈执行，Kata 不会代做 | 第一版不自动做：池保持停止准入并告警，人工排空，步骤写进安装说明（000-3、000-11）。记为已知缺口 |
-| 15 | 账本归我们自己之后，记账的时点错了就会超出池：创建失败或收到退出事件时，虚拟机可能还占着资源 | 000-6：预算从准入起占着，直到宿主上的资源确认释放；声明的规格、microVM 的配置、宿主上的预算三个量分开，换算规则由 000-5 实测；每个沙箱有自己的 cgroup 上限 |
-| 16 | 一次部署只有一套后端（D22）：池的路径出问题时，没有 `pod` 后端在同一套部署里兜底；要用 `AgentRuntime` 的客户得另用一套 `pod` 的部署 | 第一版的 `pool` 部署只用来验证，不对客户提供服务，写进说明。对客户的接口拉齐是遗留项 |
-| 17 | 后端的设置被改动，或者换后端之前没有清空：新的后端不处理旧的记录，留下没有人管的 Pod 或 microVM | 启动时检查别的后端的记录；清空的规程和核对步骤写进安装说明（待定问题 3、5） |
-| 18 | 两套后端不在同一个集群里一起跑，抽象漏出来的差别不容易被发现；持续集成要跑两种安装 | 没有定。计划作者的建议：各后端共用一组对客户接口的用例。第一版能共用的很少，因为 `pool` 的安装没有数据面；它随遗留项一起排，由 000-11 评估，第三版的“运行时一致性测试”是它的延伸。持续集成的分工由 000-11 定（待定问题 11、12） |
-| 19 | 上游可能希望两种后端并存：#431 的评审问过这一点，没有落定 | 给上游的提案更新里把 D22 写清。它是部署上的约束，后端接口本身没有写死只能有一个 |
+| Static and unit | Generated code, lint, unit tests; controllers with controller-runtime's fake client | Developer machine, CI |
+| Kubernetes side | CRDs and validation, pool controller, both placeholder tiers, allocation gate, capacity hand-off and resize against a fake runtime, regression of the backend refactoring | Kind |
+| containerd path with a stand-in | Ledger, admission, pool cgroup, events, capacity change, `pool` backend end to end, with runc instead of a microVM (to be confirmed by the Kata spikes) | Kind |
+| Kata microVM | Runtime spikes that need KVM; create, delete and resize on the real driver; end to end | A KVM-capable machine |
 
-## 不在范围内
+**Phase 1 exit criteria.**
 
-- 提案的非目标：新的 VMM、SDK 或 agent 框架；替换默认调度器；节点自动扩缩；PodGroup 与 Queue 准入；Volcano 以外的调度器。
-- 修改内部的设计提案。
-- 给开发机换内核或安装运行时。
-- 推送到 `upstream`，以及创建或发布 GitHub issue、PR、评论。
-- 一套部署里同时运行多个后端；带着存量会话换后端（D22）。
+1. A pool class yields one pool and one `Ready` placeholder Pod per selected
+   node; requested resources on the node rise by exactly the Pod's requests.
+2. Nothing is admitted while the placeholder Pod is `Pending`. Deleting the Pod
+   closes the pool, keeps sandboxes alive, and the pool reopens after
+   recreation and the allocation gate. Deleting all pools returns the capacity
+   left for ordinary Pods to its earlier value.
+3. Tier 1: the placeholder Pod is `Ready` with only a shim process on the node,
+   survives a containerd restart, and resize works on it as on tier 0. Not on
+   the critical path: if it fails, phase 1 exits on tier 0 and records why.
+4. On a `pool` deployment a native create request yields a Kata microVM on the
+   pool's node; the session is ready; a command is run in it from the node
+   through containerd (phase 1 has no AgentCube data path to the sandbox);
+   after deletion containerd has no such sandbox and the committed amount is
+   zero. No per-session Kubernetes API write occurs.
+5. A create that does not fit fails immediately with "no capacity".
+6. A `pod` deployment passes the existing end-to-end tests unchanged; a `pool`
+   deployment creates no agent-sandbox objects; a store with records of the
+   other backend is detected at startup.
+7. Every seam assigned to phase 1 has a check record; one create is one trace.
+8. Manual grow and shrink behave as described in [Key flows](#key-flows), and
+   running sandboxes survive.
 
-## 参考材料
+A result obtained with runc as the stand-in proves the path only. It does not
+count as evidence for criterion 4.
 
-| 材料 | 位置 |
+## Alternatives
+
+- **Keep one Pod per sandbox and tune warm pools.** Does not remove the
+  per-session API writes or the cost of refilling, and reserves real resources
+  for unused sandboxes. It remains available as form A.
+- **Static Pod as the carrier (#431).** Survives deletion of the mirror Pod
+  without a controller, but cannot be resized in place, requires the node agent
+  to manage manifest files, and bypasses the scheduler.
+- **Resize through the shim by recreating the placeholder Pod (#431).** Works
+  without a Kubernetes feature, at the price of a required custom shim and a
+  window in which the Pod is absent from the API.
+- **A snapshot-capable runtime first (kuasar-sandbox or CubeSandbox).** Gives
+  fast start and pause and resume early. Not chosen for phase 1, based on
+  reading their code at one version each without running it: in kuasar-sandbox
+  a capacity change means restarting a node daemon and a create that does not
+  fit is rejected asynchronously; in CubeSandbox no capacity check was found
+  on the create path when only its node layer is used; sandbox images must be
+  built into templates first; and the node stack is much heavier. It stays the
+  plan for form C.
+- **Use the runtime's own cluster control plane.** Not used: placement,
+  routing and session state stay in AgentCube, and only the node layer of a
+  runtime is driven. For CubeSandbox this means the functions it keeps in its
+  cluster layer have to be provided separately.
+- **Choose the backend per template, both backends in one deployment.** More
+  flexible, but adds dispatch by record, mixed records in one store, and
+  validation that branches by backend. Rejected in favor of a deployment-level
+  setting.
+- **One Kubernetes object per pool session.** Keeps kubectl visibility, and
+  brings back the per-session API writes this proposal sets out to remove.
+
+## Implementation Plan
+
+### Phases
+
+"Phase" is the order of delivery in this plan, not an AgentCube release number.
+
+| Phase | Goal |
 |---|---|
-| 提案 | 内部的设计提案，没有公开。本文引用的 `roadmap.md`、`02-architecture.md`、`03-scheduling.md`、`04-placeholder-runtime.md`、`05-authz.md`、`06-observability.md`、`modules/` 都是它的文件 |
-| 基线现状与回归面 | 内部报告 01 |
-| sandbox-pool 与 #431 的分析 | 内部报告 02 |
-| kuasar 上发放 microVM 的最短路径、契约核对、验证环境、三条路线（写于改用 Kata 之前） | 内部报告 03 |
-| 提案摘要：接口、对象、最小切片、接缝、待决策 | 内部报告 04；其中的接缝清单整理成了 [seams.md](seams.md) |
-| 对本计划的独立评审（第一稿修订之前的版本） | 内部报告 05；处置见 [gap-analysis.md](gap-analysis.md) 第 6 节 |
-| 对改用 Kata 之后的计划的独立评审 | 内部报告 06；处置见 [gap-analysis.md](gap-analysis.md) 第 6 节的第二张表 |
-| Kata 的研究：定位与接口、机制 | 内部的研究笔记，读的是 Kata 4.4.0（commit `2e1efbe1`），静态阅读 |
-| PVM 项目 | 公开仓库 `virt-pvm/misc`（在 PVM 上运行 Kata 的指南）、`virt-pvm/pvm-context`（宿主模块包与测试脚本）、`virt-pvm/linux` |
-| sandbox-pool 源码 | 私有仓库 `kuasar-sandbox/sandbox-pool`，`main` @ `e440730b`；“一节点一池”的旧实现在历史提交 `b5fb66c` 里 |
-| Kata Containers | 公开仓库 `kata-containers/kata-containers` |
-| kuasar-sandbox | 公开仓库 `kuasar-sandbox/orchestrator`、`kuasar-sandbox/kuasar-sandbox` 等 |
-| kuasar-sandbox 的 connector | 公开仓库 `kuasar-sandbox/connector`，读的是 `6b48c8f`：`README.md`、`docs/vswitch.md`、`docs/vswitch-operations.md`、`docs/tapfd.md`、`LICENSE_SCOPE.md` |
+| 1 | Complete placeholder-Pod flow with manual in-place resize; microVM through containerd and Kata from the native API; identity and observability seams |
+| 2 | Data plane for the pool path and the core of the E2B API (E2B is an open-source sandbox platform whose SDK many agent frameworks use): an unmodified E2B SDK creates a sandbox and runs a command; access tokens bound to a sandbox. Still a controlled environment |
+| 3 | Hardening: inventory reconciliation and fencing, placement with several Workload Manager replicas, runtime conformance tests, observability completion, pool operations (PodDisruptionBudget, node drain, per-node identity for status writes, node-pressure experiment) |
+| 4 | Automatic pool sizing and yielding to ordinary workloads; egress and credentials, audit, metering; pause and resume once a snapshot-capable runtime (form C) is supported, which is planned before this phase |
+| 5 | Workload layer, session groups and fork, delegated authorization, persistent volumes, in-sandbox telemetry, GUI sandboxes |
+| 6 | Preemption implemented as pause; combined use with Volcano's NodeShard |
+
+Phases 1 and 2 target a controlled environment. The two hardening items in
+phase 3 that restrict status writes by node identity and reconcile after a node
+adapter restart come before opening to many nodes or tenants.
+
+### Phase 1 work items
+
+Each item gets its own proposal and review before code is written.
+
+| # | Item | Depends on |
+|---|---|---|
+| 1 | Contracts: the two API types, capacity and node management protobufs, backend and placement interfaces, session record fields, backend setting, shared seam packages. No behavior change | — (runtime-dependent part after 5) |
+| 2 | Pool controller and placeholder Pod (tier 0) | 1 |
+| 3 | `placeholder-agent`: allocation gate, capacity hand-off, status and Lease; node adapter skeleton with a fake runtime | 1, 2 |
+| 4 | Placeholder runtime tier 1 (no-op shim) | 2; its acceptance also needs 3 and 12 |
+| 5 | Kata integration spikes: create path through containerd, VMM choice, containerd instance, cgroup placement, per-sandbox overhead, network | — |
+| 6 | Node adapter sandbox life cycle: driver, ledger, admission, pool cgroup, intent log | 1, 3, 5 |
+| 7 | Session store: new fields, indexes, conditional writes, outbox | 1 |
+| 8 | Workload Manager backend interface; existing logic becomes the `pod` backend. No behavior change | 1 |
+| 9 | Control-plane seams: operation registry, authorization call sites, trace propagation, life cycle events | 1, 7, 8 |
+| 10 | `pool` backend and sandbox scheduler | 6, 7, 8, 9 |
+| 11 | Integration and acceptance: chart, node installation guide, end-to-end cases for both deployments | all |
+| 12 | In-place resize of the placeholder Pod | 3 |
+
+Three lines of work can run in parallel after the first part of item 1: the
+Kubernetes side (2, 3, 12, 4), the runtime side (5, 6) and the control plane
+(7, 8, 9). They meet in item 10.
+
+| Milestone | Meaning | Environment |
+|---|---|---|
+| A | Placeholder-Pod flow including resize, against a fake runtime | Kind |
+| B | Sandboxes created directly through the node adapter: first runc as a stand-in, then Kata | Kind, then a KVM-capable machine |
+| C | Phase 1 exit: microVM from the native API, all eight exit criteria | Both |
+
+### Open questions
+
+- Is "one deployment" one cluster or one chart installation?
+- Where does a `pool` deployment declare its runtime, and how is a node with
+  the wrong runtime detected?
+- Which pool class does a create request land in once templates no longer
+  select a backend: by allowed namespace, or a default class?
+- Which containerd instance does the node adapter use: kubelet's, or a
+  dedicated one?
+- What goes into the sandbox network namespace in phase 1?
+- When and how is API parity across backends delivered, in particular
+  `AgentRuntime` on a `pool` deployment?
+- Does evidence from a PVM host count for the phase 1 exit, or is a machine
+  with hardware virtualization required?
+- How should this be merged with #431: update it, or supersede it?
+
+### Supporting material
+
+The working documents behind this proposal are kept next to it. They are
+currently written in Chinese.
+
+| Document | Content |
+|---|---|
+| [development-plan.md](development-plan.md) | Detailed plan: phase contents, exit criteria, decisions taken and pending, risks |
+| [gap-analysis.md](gap-analysis.md) | Gap analysis against the current code base and the candidate runtimes; why Kata first |
+| [seams.md](seams.md) | The 52 identity and observability seams |
+| [subtasks/](subtasks/) | Scope and acceptance of the twelve phase 1 work items |
+| [slides.md](slides.md) | Comparison of the three data-plane forms, with sources |
+| [experiments/](experiments/README.md) | Records of the runtime spikes |

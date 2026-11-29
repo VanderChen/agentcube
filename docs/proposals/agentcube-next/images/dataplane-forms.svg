@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" font-family="-apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', sans-serif" role="img" aria-label="How the three data-plane forms are deployed">
+<title>How the three data-plane forms are deployed</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#495057"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10 0 L0 5 L10 10 z" fill="#495057"/></marker>
+</defs>
+<rect width="1200" height="620" fill="#ffffff"/>
+<rect x="6" y="6" width="388" height="48" rx="6" fill="#e7f0ff" stroke="#3b6fd4" stroke-width="1.2"/>
+<text x="200.0" y="27.4" font-size="14" fill="#212529" text-anchor="middle" font-weight="bold">Form A: Pod</text>
+<text x="200.0" y="44.0" font-size="11.5" fill="#343a40" text-anchor="middle">kubernetes-sigs/agent-sandbox, today's pod backend</text>
+<rect x="6" y="60" width="388" height="94" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="16" y="76" font-size="11" fill="#5c6670" text-anchor="start" font-weight="bold">Cluster side</text>
+<rect x="16" y="82" width="368" height="28" rx="6" fill="#fff1e0" stroke="#e08a1e" stroke-width="1.2"/>
+<text x="200.0" y="100.6" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">agent-sandbox controller (separate install)</text>
+<text x="16" y="127" font-size="11.5" fill="#343a40" text-anchor="start">Per sandbox: Sandbox (+ SandboxClaim when warm) → Pod</text>
+<text x="16" y="144" font-size="11.5" fill="#343a40" text-anchor="start">Warm-up: SandboxWarmPool pre-creates Pods</text>
+<rect x="6" y="160" width="388" height="330" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="16" y="177" font-size="11.5" fill="#5c6670" text-anchor="start" font-weight="bold">Node: plain Kubernetes node, no AgentCube parts</text>
+<rect x="6" y="496" width="388" height="118" rx="4" fill="#ffffff" stroke="#adb5bd" stroke-width="1"/>
+<text x="16" y="514" font-size="12" fill="#212529" text-anchor="start" font-weight="bold">Deployment notes</text>
+<text x="16" y="535" font-size="11.5" fill="#343a40" text-anchor="start">• Nothing new on nodes; the controller runs in the cluster</text>
+<text x="16" y="555" font-size="11.5" fill="#343a40" text-anchor="start">• One sandbox = one Sandbox object + one Pod</text>
+<text x="16" y="575" font-size="11.5" fill="#343a40" text-anchor="start">• microVM isolation: Kata on the node, via RuntimeClass</text>
+<text x="16" y="595" font-size="11.5" fill="#343a40" text-anchor="start">• Warm-up = pre-created Pods holding real requests</text>
+<rect x="16" y="188" width="70" height="30" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="51.0" y="207.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">kubelet</text>
+<rect x="100" y="188" width="132" height="30" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="166.0" y="207.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">containerd (CRI)</text>
+<rect x="246" y="188" width="138" height="30" rx="6" fill="#fff1e0" stroke="#e08a1e" stroke-width="1.2"/>
+<text x="315.0" y="207.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">runc / gVisor / Kata</text>
+<path d="M86 203 L100 203" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<path d="M232 203 L246 203" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="16" y="236" width="114" height="150" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="73" y="255" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Sandbox Pod</text>
+<rect x="26" y="264" width="94" height="24" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="73.0" y="280.2" font-size="11" fill="#343a40" text-anchor="middle">pause</text>
+<rect x="26" y="294" width="94" height="46" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2"/>
+<text x="73.0" y="314.3" font-size="11" fill="#343a40" text-anchor="middle">workload</text>
+<text x="73.0" y="328.4" font-size="10" fill="#5c6670" text-anchor="middle">PicoD or agent</text>
+<text x="73" y="358" font-size="10.5" fill="#343a40" text-anchor="middle">Pod IP (CNI)</text>
+<text x="73" y="374" font-size="10.5" fill="#343a40" text-anchor="middle">own cgroup</text>
+<path d="M73 218 L73 236" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="143" y="236" width="114" height="150" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="200" y="255" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Sandbox Pod</text>
+<rect x="153" y="264" width="94" height="24" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="200.0" y="280.2" font-size="11" fill="#343a40" text-anchor="middle">pause</text>
+<rect x="153" y="294" width="94" height="46" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2"/>
+<text x="200.0" y="314.3" font-size="11" fill="#343a40" text-anchor="middle">workload</text>
+<text x="200.0" y="328.4" font-size="10" fill="#5c6670" text-anchor="middle">PicoD or agent</text>
+<text x="200" y="358" font-size="10.5" fill="#343a40" text-anchor="middle">Pod IP (CNI)</text>
+<text x="200" y="374" font-size="10.5" fill="#343a40" text-anchor="middle">own cgroup</text>
+<path d="M200 218 L200 236" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="270" y="236" width="114" height="150" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="327" y="255" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Warm Pod</text>
+<rect x="280" y="264" width="94" height="24" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="327.0" y="280.2" font-size="11" fill="#343a40" text-anchor="middle">pause</text>
+<rect x="280" y="294" width="94" height="46" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2"/>
+<text x="327.0" y="314.3" font-size="11" fill="#343a40" text-anchor="middle">unclaimed</text>
+<text x="327.0" y="328.4" font-size="10" fill="#5c6670" text-anchor="middle">PicoD</text>
+<text x="327" y="358" font-size="10.5" fill="#343a40" text-anchor="middle">Pod IP (CNI)</text>
+<text x="327" y="374" font-size="10.5" fill="#343a40" text-anchor="middle">own cgroup</text>
+<path d="M327 218 L327 236" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<text x="200" y="414" font-size="11.5" fill="#343a40" text-anchor="middle">Pods placed by kube-scheduler, started by kubelet</text>
+<text x="200" y="434" font-size="11.5" fill="#343a40" text-anchor="middle">Isolation depends on the RuntimeClass</text>
+<text x="200" y="486" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">Access: Router → PodIP:port</text>
+<rect x="406" y="6" width="388" height="48" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="600.0" y="27.4" font-size="14" fill="#212529" text-anchor="middle" font-weight="bold">Form B: placeholder Pod + Kata</text>
+<text x="600.0" y="44.0" font-size="11.5" fill="#343a40" text-anchor="middle">microVMs via containerd, no snapshots; planned for phase 1</text>
+<rect x="406" y="60" width="388" height="94" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="416" y="76" font-size="11" fill="#5c6670" text-anchor="start" font-weight="bold">Cluster side</text>
+<rect x="416" y="82" width="368" height="28" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="600.0" y="100.6" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Pool controller: its own Deployment (proposed)</text>
+<text x="416" y="127" font-size="11.5" fill="#343a40" text-anchor="start">Class → one SandboxPool + placeholder Pod per node</text>
+<text x="416" y="144" font-size="11.5" fill="#343a40" text-anchor="start">Per sandbox: no Kubernetes object</text>
+<rect x="406" y="160" width="388" height="330" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="416" y="177" font-size="11.5" fill="#5c6670" text-anchor="start" font-weight="bold">Node: Kubernetes node with /dev/kvm</text>
+<rect x="406" y="496" width="388" height="118" rx="4" fill="#ffffff" stroke="#adb5bd" stroke-width="1"/>
+<text x="416" y="514" font-size="12" fill="#212529" text-anchor="start" font-weight="bold">Deployment notes</text>
+<text x="416" y="535" font-size="11.5" fill="#343a40" text-anchor="start">• New on nodes: placeholder-agent, node adapter, Kata, VMM</text>
+<text x="416" y="555" font-size="11.5" fill="#343a40" text-anchor="start">• Sandboxes are not Pods, nor in the placeholder's cgroup</text>
+<text x="416" y="575" font-size="11.5" fill="#343a40" text-anchor="start">• Content is an OCI image; every create is a cold start</text>
+<text x="416" y="595" font-size="11.5" fill="#343a40" text-anchor="start">• Node adapter owns ledger and admission; network open</text>
+<rect x="416" y="186" width="176" height="58" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="504.0" y="204.4" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Placeholder Pod</text>
+<text x="504.0" y="219.9" font-size="11" fill="#343a40" text-anchor="middle">pause or no-op shim</text>
+<text x="504.0" y="235.1" font-size="11" fill="#343a40" text-anchor="middle">requests = pool size</text>
+<rect x="602" y="186" width="182" height="58" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="693.0" y="204.4" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">placeholder-agent</text>
+<text x="693.0" y="219.9" font-size="11" fill="#343a40" text-anchor="middle">DaemonSet (proposed)</text>
+<text x="693.0" y="235.1" font-size="11" fill="#343a40" text-anchor="middle">pool status · /resize</text>
+<path d="M693 244 L693 264" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<text x="685" y="258" font-size="10" fill="#5c6670" text-anchor="end">capacity interface (local socket)</text>
+<rect x="416" y="264" width="368" height="62" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="600.0" y="284.4" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Node adapter (host or privileged DaemonSet, open)</text>
+<text x="600.0" y="299.9" font-size="11" fill="#343a40" text-anchor="middle">pool ledger · admission · per-sandbox cgroup · netns</text>
+<text x="600.0" y="315.1" font-size="11" fill="#5c6670" text-anchor="middle">called directly by the Workload Manager, gRPC + mTLS</text>
+<path d="M600 326 L600 334" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="416" y="334" width="368" height="28" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="600.0" y="352.2" font-size="11" fill="#343a40" text-anchor="middle">containerd (instance open): own namespace (unverified)</text>
+<path d="M600 362 L600 370" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="416" y="370" width="368" height="68" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="424" y="384" font-size="10.5" fill="#5c6670" text-anchor="start">Pool parent cgroup: limit = pool size (proposed, unverified)</text>
+<rect x="424" y="389" width="112" height="42" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="480.0" y="407.3" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<text x="480.0" y="422.3" font-size="10.5" fill="#343a40" text-anchor="middle">Kata shim + VMM</text>
+<path d="M480 431 L480 445" fill="none" stroke="#495057" stroke-width="1.2"/>
+<rect x="544" y="389" width="112" height="42" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="600.0" y="407.3" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<text x="600.0" y="422.3" font-size="10.5" fill="#343a40" text-anchor="middle">Kata shim + VMM</text>
+<path d="M600 431 L600 445" fill="none" stroke="#495057" stroke-width="1.2"/>
+<rect x="664" y="389" width="112" height="42" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="720.0" y="407.3" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<text x="720.0" y="422.3" font-size="10.5" fill="#343a40" text-anchor="middle">Kata shim + VMM</text>
+<path d="M720 431 L720 445" fill="none" stroke="#495057" stroke-width="1.2"/>
+<rect x="416" y="445" width="368" height="24" rx="6" fill="#fff1e0" stroke="#e08a1e" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="600.0" y="461.2" font-size="11" fill="#343a40" text-anchor="middle">connector (candidate): per-sandbox veth · identity · ingress</text>
+<text x="600" y="486" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">Access: node-local in phase 1, ingress in phase 2</text>
+<rect x="806" y="6" width="388" height="48" rx="6" fill="#fff1e0" stroke="#e08a1e" stroke-width="1.2"/>
+<text x="1000.0" y="27.4" font-size="14" fill="#212529" text-anchor="middle" font-weight="bold">Form C: placeholder Pod + snapshot stack</text>
+<text x="1000.0" y="44.0" font-size="11.5" fill="#343a40" text-anchor="middle">kuasar-sandbox / CubeSandbox: snapshots, pause and resume</text>
+<rect x="806" y="60" width="388" height="94" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="816" y="76" font-size="11" fill="#5c6670" text-anchor="start" font-weight="bold">Cluster side</text>
+<rect x="816" y="82" width="368" height="28" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="1000.0" y="100.6" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Pool controller: its own Deployment (as form B)</text>
+<text x="816" y="127" font-size="11.5" fill="#343a40" text-anchor="start">Pools as in form B; no Kubernetes object per sandbox</text>
+<text x="816" y="144" font-size="11.5" fill="#343a40" text-anchor="start">The runtime's own cluster control plane is not used</text>
+<rect x="806" y="160" width="388" height="330" rx="4" fill="#fafbfc" stroke="#dee2e6" stroke-width="1"/>
+<text x="816" y="177" font-size="11.5" fill="#5c6670" text-anchor="start" font-weight="bold">Node: Kubernetes node with /dev/kvm</text>
+<rect x="806" y="496" width="388" height="118" rx="4" fill="#ffffff" stroke="#adb5bd" stroke-width="1"/>
+<text x="816" y="514" font-size="12" fill="#212529" text-anchor="start" font-weight="bold">Deployment notes</text>
+<text x="816" y="535" font-size="11.5" fill="#343a40" text-anchor="start">• New on nodes: placeholder-agent, node adapter, the stack</text>
+<text x="816" y="555" font-size="11.5" fill="#343a40" text-anchor="start">• kuasar-sandbox: ledger, snapshots, network, ingress on node</text>
+<text x="816" y="575" font-size="11.5" fill="#343a40" text-anchor="start">• CubeSandbox: admission, ingress, builds are cluster-side</text>
+<text x="816" y="595" font-size="11.5" fill="#343a40" text-anchor="start">• Coexistence with a Kubernetes node is not verified yet</text>
+<rect x="816" y="186" width="176" height="58" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.2"/>
+<text x="904.0" y="204.4" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Placeholder Pod</text>
+<text x="904.0" y="219.9" font-size="11" fill="#343a40" text-anchor="middle">pause or no-op shim</text>
+<text x="904.0" y="235.1" font-size="11" fill="#343a40" text-anchor="middle">requests = pool size</text>
+<rect x="1002" y="186" width="182" height="58" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="1093.0" y="204.4" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">placeholder-agent</text>
+<text x="1093.0" y="219.9" font-size="11" fill="#343a40" text-anchor="middle">DaemonSet (proposed)</text>
+<text x="1093.0" y="235.1" font-size="11" fill="#343a40" text-anchor="middle">pool status · /resize</text>
+<path d="M1093 244 L1093 264" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<text x="1085" y="258" font-size="10" fill="#5c6670" text-anchor="end">capacity interface (local socket)</text>
+<rect x="816" y="264" width="368" height="40" rx="6" fill="#e6f6ec" stroke="#2f9e55" stroke-width="1.2"/>
+<text x="1000.0" y="281.0" font-size="12" fill="#212529" text-anchor="middle" font-weight="bold">Node adapter</text>
+<text x="1000.0" y="296.5" font-size="11" fill="#343a40" text-anchor="middle">translates only; the stack does ledger and admission</text>
+<path d="M1000 304 L1000 314" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="816" y="314" width="368" height="126" rx="6" fill="#fff1e0" stroke="#e08a1e" stroke-width="1.2"/>
+<text x="824" y="330" font-size="11.5" fill="#212529" text-anchor="start" font-weight="bold">Runtime node stack: host services, one of the two</text>
+<rect x="824" y="337" width="172" height="96" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2"/>
+<text x="910.0" y="353.1" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">kuasar-sandbox</text>
+<text x="910.0" y="367.9" font-size="10.5" fill="#343a40" text-anchor="middle">conductor (ledger, admission)</text>
+<text x="910.0" y="382.4" font-size="10.5" fill="#343a40" text-anchor="middle">Proxy (data ingress)</text>
+<text x="910.0" y="396.9" font-size="10.5" fill="#343a40" text-anchor="middle">connector (network)</text>
+<text x="910.0" y="411.4" font-size="10.5" fill="#343a40" text-anchor="middle">sandbox-ctl + CH per sandbox</text>
+<text x="910.0" y="425.9" font-size="10.5" fill="#343a40" text-anchor="middle">template build on the node</text>
+<rect x="1004" y="337" width="172" height="96" rx="6" fill="#ffffff" stroke="#adb5bd" stroke-width="1.2"/>
+<text x="1090.0" y="360.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">CubeSandbox</text>
+<text x="1090.0" y="375.2" font-size="10.5" fill="#343a40" text-anchor="middle">Cubelet (embeds containerd)</text>
+<text x="1090.0" y="389.7" font-size="10.5" fill="#343a40" text-anchor="middle">CubeVS · CubeEgress</text>
+<text x="1090.0" y="404.2" font-size="10.5" fill="#343a40" text-anchor="middle">CubeShim + VMM per sandbox</text>
+<text x="1090.0" y="418.7" font-size="10.5" fill="#b3541e" text-anchor="middle">admission, ingress: cluster</text>
+<path d="M1000 440 L1000 447" fill="none" stroke="#495057" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="824" y="447" width="76" height="22" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="862.0" y="462.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<rect x="908" y="447" width="76" height="22" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="946.0" y="462.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<rect x="992" y="447" width="76" height="22" rx="6" fill="#f3ebff" stroke="#7b55c7" stroke-width="1.2"/>
+<text x="1030.0" y="462.4" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">microVM</text>
+<text x="1080" y="462" font-size="11" fill="#5c6670" text-anchor="start">from snapshot</text>
+<text x="1000" y="486" font-size="11.5" fill="#212529" text-anchor="middle" font-weight="bold">Access: Router → node data ingress</text>
+</svg>
