@@ -1,5 +1,7 @@
 # Placeholder reservations and real sandbox lifecycle
 
+[简体中文](capacity-and-lifecycle_zh.md)
+
 An operator reserving 8 CPUs and 32 GiB on a node should see one reservation in Kubernetes whether the pool contains zero or forty sandboxes. A developer deleting one of those sandboxes should see the session disappear only after its host resources have been reclaimed. These operations have different owners, failure boundaries and clocks.
 
 ## Decisions relative to PR #524
@@ -10,7 +12,7 @@ An operator reserving 8 CPUs and 32 GiB on a node should see one reservation in 
 | What lives inside a placeholder Pod? | A small reservation workload. In forms B and C the actual sandboxes run in their own isolation domains on the node. A pool-level cgroup has a lifetime independent of the Pod UID. Many sandbox incarnations may consume one pool. |
 | Does the API server see each sandbox create? | Form A uses Kubernetes sandbox objects. In B and C the node adapter and WorkloadManager perform create and delete. Kubernetes watches supply pool information and aggregate status is reported asynchronously. VM lifecycle and admission require zero per-session Kubernetes writes. A pool storage class must offer a pre-provisioned or provider-native path that also avoids per-session Kubernetes writes. |
 | Which CRs explain capacity to an operator? | An administrator creates a `SandboxPoolClass`. The controller expands its node selector to one cluster-scoped `SandboxPool` per node. We propose a namespaced `PlaceholderReservation` CR for inspection of each logical carrier. The customer continues to use AgentCube templates. Replica sets and sandbox groups are outside this capacity API. |
-| Who serves the container runtime interface for the carrier? | A baseline carrier uses an ordinary pause container. An optional RuntimeClass selects a lightweight carrier shim that serves the reservation workload's Task API. The node agent remains responsible for the allocation gate in both cases. Tenant VMs use the separately configured sandbox runtime. |
+| Who serves the container runtime interface for the carrier? | A baseline carrier uses an ordinary pause container. An optional RuntimeClass selects a lightweight carrier shim that serves the reservation workload's Task API. `placeholder-agent` checks the allocation gate in both cases. Tenant VMs use the separately configured sandbox runtime. |
 
 These decisions address the four public review threads on backend selection, Pod ownership, API-server traffic and CRD scope. The revision retains the API-managed Pod and the node admission boundary introduced in #524. [PR #524 at acaa217](https://github.com/pierre-gong/agentcube/blob/acaa217a3aba112d341fe2ace7e31a87273d36f1/docs/proposals/placeholder-pod-proposal/README.md) · [Review discussion](https://github.com/volcano-sh/agentcube/pull/524) · [Original motivation in issue #430](https://github.com/volcano-sh/agentcube/issues/430)
 
@@ -79,6 +81,18 @@ Idempotence is keyed by sandbox ID and generation. A duplicate create with the s
 
 On delete, persist a tombstone, revoke routing for that generation, coordinate cancellation with any in-flight create, stop the guest, detach the session's network and storage and confirm host processes, runtime metadata and cgroups have been reclaimed. Retained workspace data follows its retention policy. Release the charge and acknowledge deletion last. An exec-process exit is distinct from sandbox exit. After adapter restart, rebuild charges and tombstones against provider inventory before opening admission. Escalate unidentifiable resources for reconciliation and keep their capacity unavailable. A pod-backend rollback or backend change requires draining and checking both the session store and actual resources first.
 
+### Storage isolation throughout a sandbox activation
+
+The placeholder reserves CPU and memory. The backend admits storage separately against the tenant's quota and the selected storage class's available capacity. Two sandboxes belonging to the same tenant get different writable layers and scratch allocations. They share a durable workspace only through an explicit, authorized attachment with compatible access modes. A read-only image base can be reused within its authorized trust domain. The same authorization applies when a checkpoint or a warm instance supplies the base. [Storage classes, mounts and recovery](network-and-storage.md)
+
+| Operation | Ownership, accounting and completion |
+|---|---|
+| Create or claim | Before creating a writable layer, allocating scratch or attaching a volume, durably record the tenant, sandbox ID, activation generation, operation ID and authorized volume identity. Reserve the applicable storage quota once per allocation. Record each returned provider handle against that intent. Before readiness, confirm the private allocations, expected mount target, enforced access mode and required limits. An unsupported isolation requirement fails validation. A partial attach keeps the session pending while its outcome is resolved. |
+| Pause, restore or fork | Charge a retained checkpoint to its owner through its retention lifetime. Restore and fork authorize each artifact and external volume again. Allocate fresh private writable state for a new activation. A single-writer workspace can move only after the provider fences the old attachment epoch or confirms that the former workload stopped and detached. A resumed or forked instance cannot inherit write authority from a saved process or mount table. |
+| Delete, retry or recover | Stop access for the retiring generation, unmount and detach its own handles, and reclaim its private bytes. Before reassigning a backing allocation, the driver must guarantee a fresh logical allocation free of readable data from the former owner. Treat a timeout as an unknown result. Keep the attachment fenced against reassignment and retain unresolved charges until inspection confirms cleanup. Retries and late callbacks can release only the original allocation and epoch. An explicitly retained volume remains charged to its owner after the session's attachment charge ends. Confirm a session deletion after all its disposable allocations and attachments have reached their terminal state. |
+
+Pool and runtime status can expose aggregate quantities and cleanup conditions. The session inventory keeps the private allocation identities and their recovery state. Node or adapter restart must reconstruct that state from recorded intents and provider observations before an affected writer or backing allocation can be reused.
+
 ## Acceptance scenarios
 
 | Scenario | Observable evidence required from an implementation |
@@ -87,6 +101,7 @@ On delete, persist a tombstone, revoke routing for that generation, coordinate c
 | Evict, partition, replace | Retain an executing guest, block new creates after loss observation or freshness deadline, keep the reservation CR UID, change its Pod UID and resume only after fresh allocation. Replay a stale presence event and an old operation during recovery. |
 | Compete for the last slot | Send two creates whose budgets each fit the remaining capacity but whose sum exceeds it. Observe one durable charge and a definitive pre-admission rejection. Repeat across agent restart after node apply but before status write. |
 | Crash at ambiguous boundaries | Drop the reply after VM creation, restart WorkloadManager, retry delete while an old create is blocked. Confirm one instance per generation, one released charge, no late resurrection and one terminal outbox entry. |
+| Isolate storage through reuse and recovery | Give two sandboxes the same guest mount paths and distinct private data, first within one tenant and then across two tenants. Reopen a retained workspace only under its grant. Lose the response after attach, restore or fork where supported, and retry deletion of the old generation. Inspect guest-visible bytes, writer epochs and quota records. Each private layer stays isolated, a replacement writer waits for fencing, old cleanup cannot detach a new writer, and each charge ends exactly once at the appropriate lifetime boundary. |
 | Inspect and remove | Recreate the reservation CR while guests are running. Verify unchanged admissions and sessions. Attempt to report a different node's pool or a controller-owned field with a reporter credential and observe rejection. Drain and delete a pool, check that all charges, runtime instances, ephemeral attachments, carrier and projection are gone. |
 
 These are proposed acceptance tests. A simulated runtime can exercise ordering and faults on Kind. A real runtime host is required for evidence about guest startup, cgroup membership, memory overhead and teardown.

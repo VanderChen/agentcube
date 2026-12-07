@@ -7,12 +7,14 @@ reviewers:
 approvers:
   - TBD
 creation-date: 2026-11-30
-last-updated: 2026-12-06
+last-updated: 2026-12-07
 status: draft
 tracking-issue: https://github.com/volcano-sh/agentcube/issues/430
 ---
 
 # AgentCube Next sandbox architecture
+
+[简体中文](README_zh.md)
 
 ## Summary
 
@@ -25,7 +27,7 @@ This draft revises Pierre Gong's placeholder-Pod proposal at its original path. 
 | Design chapter | Question it answers |
 |---|---|
 | [Reservation and sandbox lifecycle](capacity-and-lifecycle.md) | Who owns a placeholder, what does its status prove, and who can admit or destroy a real sandbox? |
-| [Network and storage](network-and-storage.md) | How do the Router, proxy and workspace attachment behave on each form? |
+| [Network and storage](network-and-storage.md) | How do routing, storage isolation and workspace attachment work on each form? |
 | [Identity and observability](identity-and-observability.md) | Who may act for a session, how are credentials confined, and how does an operator explain a failure? |
 | [openJiuwen Swarm integration](openjiuwen-swarm.md) | How does a Swarm tool call reach AgentCube with the behavior the existing sandbox provider expects? |
 
@@ -38,6 +40,7 @@ Issue #430 describes the coupling between Kubernetes scheduling, warm-pool occup
 - Keep the Pod path usable with its existing AgentRuntime and CodeInterpreter clients. Give the three forms a shared session, routing and workspace contract, with explicit capability checks for template and runtime features.
 - Make reservation health inspectable in Kubernetes. Keep live inventory, session credentials and per-sandbox events off the pool's Kubernetes write path. Admission must remain safe when a cached pool summary is stale.
 - Bind ingress, egress policy, volumes and telemetry to the tenant and current sandbox generation. Reuse the same authorization decision and correlation keys on every form.
+- Isolate each sandbox's writable storage from other sandboxes, including those in the same tenant. Share a workspace only through a scoped grant. Require the backend to enforce the requested access mode and retention rules before reporting readiness.
 - Allow a Swarm deployment to select AgentCube in place of its Bubblewrap runtime while retaining the tool and workspace semantics on which callers rely.
 
 ### Non-goals
@@ -54,6 +57,7 @@ Issue #430 describes the coupling between Kubernetes scheduling, warm-pool occup
 | A platform operator reserves part of a mixed-use node. Later, the placeholder Pod is replaced while sessions are running. | The scheduler accounts for one reservation. The operator can see which Pod UID kubelet admitted and which capacity the node acknowledges. New admissions close on loss of that evidence. Existing sessions keep their identities. The replacement passes its own gate. |
 | An existing Pod-backend customer upgrades AgentCube and invokes a CodeInterpreter with its existing SDK, template, identity and volume settings. | The Pod installation continues to serve that request without pool components. A customer using a pool installation gets an explicit capability error for an unsupported required template field before resources are committed. |
 | An agent developer writes a file, disconnects, and reconnects to a running sandbox. A second tenant guesses the session ID. | The first caller sees the same workspace on reconnect. The second cannot route traffic or attach the volume. A new session receives the previous data only through an authorized retained-volume attachment. |
+| Two agents in the same tenant use identical project names. Their owner later grants the second agent read access to one retained workspace. | Each agent initially sees only its own writable layer and scratch. After the grant, the second sees the selected workspace read-only through both shell and file tools. Their other files remain private. |
 | An SRE investigates a tool timeout after a node restarts. | One trace or request ID connects the Swarm call, authorization decision, proxy and runtime outcome. The SRE can distinguish loss of capacity, an unreachable sandbox, a policy denial and an unknown command outcome without inspecting command bodies or credentials. |
 | A Swarm operator replaces the local Bubblewrap runtime for a workspace. | File, shell and code tools still use jiuwenbox. The selected AgentCube session owns the execution and file state. A disconnected client can recover supported operations. An ambiguous command result never triggers a second local execution. |
 
@@ -89,6 +93,7 @@ The alternatives in the diagram describe different installations. The Pod backen
 | Lifecycle authority | Workload Manager drives agent-sandbox objects and observes the resulting Pod | Workload Manager calls the node adapter, which drives containerd/Kata | Same adapter contract with the runtime's create, inspect, delete and advertised snapshot operations |
 | Reservation and admission | Kubernetes schedules a real Pod or supplies a warm one | Scheduler and kubelet admit the carrier. The adapter atomically charges sessions to that capacity | Same reservation gate. The adapter accounts for runtime reservations and reconciles against the stack's inventory |
 | Network and storage | Pod network, optional proxy sidecar, Kubernetes-backed volumes | Private guest link to a node proxy, OCI root and adapter-managed workspace | Runtime endpoint and image/workspace handles translated by the adapter |
+| Storage isolation | A sandbox Pod has private writable layers and scratch. The Pod backend resolves permitted PVCs in the tenant namespace | Each guest receives its own writable root and scratch. The node adapter attaches only the volumes covered by its grant | An authorized immutable snapshot base may be shared. Each restored or forked instance gets a private writable layer and fresh grants for external volumes |
 | Restore | Reconnect to a live Pod. Reattach retained data where supported | Reconnect to a live VM. A new VM requires a fresh boot and authorized storage | Restore only under a compatible profile. Rebind network, credentials and storage to the new generation before routing |
 
 The deployment records its selected backend alongside the inventory. A rolling upgrade reads legacy Pod records on Form A. A form change requires stopping admission, draining sessions and reconciling runtime inventory, routes and outstanding attachments before pointing the new installation at the store. A mismatched live record or unresolved cleanup blocks the switch.
@@ -108,6 +113,8 @@ Only Form A creates Kubernetes objects for each sandbox. B and C can reference s
 ## Acceptance
 
 The decisive test is to replay the **same client scenario** against each form advertising the required capabilities. Create a sandbox, execute a workspace write, reconnect, read the bytes, attempt access as another tenant, delete the session, and try the old route again. The owner sees the same file while the session is live, the second tenant is denied, and deletion fences the route before another session can reuse its network or storage resources.
+
+To qualify storage isolation, run two same-tenant sessions and one session in another tenant. Write distinct markers, grant read-only access to one workspace, and attempt writes through both shell and file APIs. Verify private data is invisible outside its sandbox, sharing exposes only the granted data, and recycling scratch cannot reveal a previous occupant's marker. After loss of a single writer, a new writer waits for positive fencing evidence. [Storage contract and qualification cases](network-and-storage.md)
 
 Pool-specific acceptance adds concurrent admission at the last available slot, carrier replacement during a live session, and recovery from a lost create or delete response. Count API writes by object and identity during a session burst. Reservation maintenance may write at node cadence. There must be zero per-session Kubernetes writes, including Events or status exported at one write per session. A Kind exercise can establish Kubernetes behavior. The same checks on real Kata and on the selected snapshot runtime are needed to establish VM accounting, isolation and recovery. The four chapters define the failure observations and capability-specific cases.
 
